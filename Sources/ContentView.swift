@@ -1086,10 +1086,35 @@ class VaultViewModel: ObservableObject {
     }
 
     private func parseStoryFromNextFlightRSC(_ html: String) -> (snaps: [StorySnapInfo], foundStructure: Bool) {
-        var snaps: [StorySnapInfo] = []
-        let hasNextF = html.contains("__next_f") || html.contains("snapList") || html.contains("userProfile")
+        let rscStream = extractNextFlightStream(from: html)
+        let chunks = parseRSCChunks(from: rscStream)
+        let hasValidStructure = !chunks.isEmpty
+            || html.contains("__next_f")
+            || html.contains("publicProfile")
+            || html.contains("userProfile")
+            || html.contains("snapList")
 
-        let unescaped = html
+        // 1. البنية الجديدة (Next.js App Router RSC): البحث عن عنصر live_story وحل مرجع playback ($chunkId:...)
+        if let livePlayback = findLiveStoryPlayback(in: chunks) {
+            let snaps = extractSnapsFromPlayback(livePlayback.playback, fallbackDateMs: livePlayback.postedAtMs)
+            if !snaps.isEmpty {
+                return (snaps, true)
+            }
+        }
+
+        // 2. مسار احتياطي عبر publicProfile.activeStory.lastSnapId -> entry.playback
+        if let activeInfo = findActiveStoryInfo(in: chunks),
+           let entryPlayback = findEntryPlayback(matchingSnapId: activeInfo.lastSnapId, in: chunks) {
+            let snaps = extractSnapsFromPlayback(entryPlayback, fallbackDateMs: activeInfo.postedAtMs)
+            if !snaps.isEmpty {
+                return (snaps, true)
+            }
+        }
+
+        // 3. توافق خلفي مع بنية RSC القديمة (snapList / snapUrls) إن وُجدت لبعض الحسابات
+        var snaps: [StorySnapInfo] = []
+        let sourceText = rscStream.isEmpty ? html : rscStream
+        let unescaped = sourceText
             .replacingOccurrences(of: #"\\\""#, with: #"""#)
             .replacingOccurrences(of: #"\\/"#, with: "/")
             .replacingOccurrences(of: #"\"#, with: #"""#)
@@ -1163,7 +1188,254 @@ class VaultViewModel: ObservableObject {
             }
         }
 
-        return (snaps, hasNextF)
+        return (snaps, hasValidStructure)
+    }
+
+    private func extractNextFlightStream(from html: String) -> String {
+        var result = ""
+        let marker = "self.__next_f.push("
+        var searchStart = html.startIndex
+
+        while let markerRange = html.range(of: marker, range: searchStart..<html.endIndex) {
+            var cursor = markerRange.upperBound
+            while cursor < html.endIndex && (html[cursor].isWhitespace || html[cursor].isNewline) {
+                cursor = html.index(after: cursor)
+            }
+            guard cursor < html.endIndex, html[cursor] == "[" else {
+                searchStart = markerRange.upperBound
+                continue
+            }
+
+            let arrayStart = cursor
+            var inString = false
+            var isEscaped = false
+            var depth = 0
+            var arrayEnd: String.Index? = nil
+
+            while cursor < html.endIndex {
+                let ch = html[cursor]
+                if isEscaped {
+                    isEscaped = false
+                } else if ch == "\\" && inString {
+                    isEscaped = true
+                } else if ch == "\"" {
+                    inString.toggle()
+                } else if !inString {
+                    if ch == "[" {
+                        depth += 1
+                    } else if ch == "]" {
+                        depth -= 1
+                        if depth == 0 {
+                            arrayEnd = html.index(after: cursor)
+                            break
+                        }
+                    }
+                }
+                cursor = html.index(after: cursor)
+            }
+
+            if let end = arrayEnd {
+                let jsonSlice = String(html[arrayStart..<end])
+                if let data = jsonSlice.data(using: .utf8),
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                   arr.count >= 2,
+                   let chunkStr = arr[1] as? String {
+                    result.append(chunkStr)
+                }
+                searchStart = end
+            } else {
+                searchStart = markerRange.upperBound
+            }
+        }
+        return result
+    }
+
+    private func parseRSCChunks(from rscStream: String) -> [String: Any] {
+        var chunks: [String: Any] = [:]
+        guard !rscStream.isEmpty else { return chunks }
+
+        for rawLine in rscStream.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, let colonIdx = line.firstIndex(of: ":") else { continue }
+
+            let chunkId = String(line[..<colonIdx])
+            let payloadStart = line.index(after: colonIdx)
+            guard payloadStart < line.endIndex else { continue }
+
+            let payload = String(line[payloadStart...])
+            guard payload.hasPrefix("{") || payload.hasPrefix("[") else { continue }
+
+            if let data = payload.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) {
+                chunks[chunkId] = obj
+            }
+        }
+        return chunks
+    }
+
+    private func resolveRSCReference(_ ref: String, chunks: [String: Any]) -> Any? {
+        guard ref.hasPrefix("$") else { return nil }
+        let parts = ref.dropFirst().split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard let rootId = parts.first, var current: Any = chunks[rootId] else { return nil }
+
+        for key in parts.dropFirst() {
+            if let arr = current as? [Any] {
+                if let idx = Int(key), idx >= 0, idx < arr.count {
+                    current = arr[idx]
+                } else if key == "props", arr.count >= 4, (arr[0] as? String) == "$" {
+                    current = arr[3]
+                } else {
+                    return nil
+                }
+            } else if let dict = current as? [String: Any] {
+                guard let next = dict[key] else { return nil }
+                current = next
+            } else {
+                return nil
+            }
+        }
+        return current
+    }
+
+    private func findLiveStoryPlayback(in chunks: [String: Any]) -> (playback: [String: Any], postedAtMs: Double?)? {
+        for value in chunks.values {
+            if let found = searchLiveStory(in: value, chunks: chunks) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func searchLiveStory(in node: Any, chunks: [String: Any]) -> (playback: [String: Any], postedAtMs: Double?)? {
+        if let dict = node as? [String: Any] {
+            if let tile = dict["tile"] as? [String: Any],
+               (tile["contentType"] as? String) == "live_story" {
+                let postedAtMs = (dict["postedAtMs"] as? NSNumber)?.doubleValue
+                if let pbDict = dict["playback"] as? [String: Any] {
+                    return (pbDict, postedAtMs)
+                }
+                if let pbRef = dict["playback"] as? String,
+                   let resolved = resolveRSCReference(pbRef, chunks: chunks) as? [String: Any] {
+                    return (resolved, postedAtMs)
+                }
+            }
+            for child in dict.values {
+                if let found = searchLiveStory(in: child, chunks: chunks) {
+                    return found
+                }
+            }
+        } else if let arr = node as? [Any] {
+            for item in arr {
+                if let found = searchLiveStory(in: item, chunks: chunks) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findActiveStoryInfo(in chunks: [String: Any]) -> (lastSnapId: String, postedAtMs: Double?)? {
+        for value in chunks.values {
+            if let found = searchActiveStory(in: value) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func searchActiveStory(in node: Any) -> (lastSnapId: String, postedAtMs: Double?)? {
+        if let dict = node as? [String: Any] {
+            if let active = dict["activeStory"] as? [String: Any],
+               let lastSnapId = active["lastSnapId"] as? String,
+               !lastSnapId.isEmpty {
+                let postedAtMs = (active["postedAtMs"] as? NSNumber)?.doubleValue
+                return (lastSnapId, postedAtMs)
+            }
+            for child in dict.values {
+                if let found = searchActiveStory(in: child) {
+                    return found
+                }
+            }
+        } else if let arr = node as? [Any] {
+            for item in arr {
+                if let found = searchActiveStory(in: item) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findEntryPlayback(matchingSnapId snapId: String, in chunks: [String: Any]) -> [String: Any]? {
+        for value in chunks.values {
+            if let found = searchEntryPlayback(in: value, snapId: snapId) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func searchEntryPlayback(in node: Any, snapId: String) -> [String: Any]? {
+        if let dict = node as? [String: Any] {
+            if let entry = dict["entry"] as? [String: Any],
+               (entry["id"] as? String) == snapId,
+               let playback = entry["playback"] as? [String: Any] {
+                return playback
+            }
+            for child in dict.values {
+                if let found = searchEntryPlayback(in: child, snapId: snapId) {
+                    return found
+                }
+            }
+        } else if let arr = node as? [Any] {
+            for item in arr {
+                if let found = searchEntryPlayback(in: item, snapId: snapId) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
+    private func extractSnapsFromPlayback(_ playback: [String: Any], fallbackDateMs: Double?) -> [StorySnapInfo] {
+        guard let sequence = playback["sequence"] as? [String: Any],
+              let items = sequence["items"] as? [[String: Any]] else {
+            return []
+        }
+
+        var timestamp = Date().timeIntervalSince1970
+        let rawDateMs = (playback["dateMs"] as? NSNumber)?.doubleValue ?? fallbackDateMs
+        if let ms = rawDateMs, ms > 0 {
+            timestamp = ms > 10_000_000_000 ? (ms / 1000.0) : ms
+        }
+
+        var snaps: [StorySnapInfo] = []
+        var seenUrls = Set<String>()
+
+        for (idx, item) in items.enumerated() {
+            guard let src = item["src"] as? String, !src.isEmpty else { continue }
+            guard !seenUrls.contains(src) else { continue }
+            seenUrls.insert(src)
+
+            let kind = (item["kind"] as? String)?.lowercased() ?? ""
+            let isVideo = (kind == "video") || src.lowercased().contains(".mp4")
+
+            var snapId = item["id"] as? String ?? ""
+            if snapId.isEmpty {
+                let cleanUrl = src.components(separatedBy: "?").first ?? src
+                snapId = URL(string: cleanUrl)?.lastPathComponent ?? UUID().uuidString
+            }
+
+            snaps.append(StorySnapInfo(
+                id: snapId,
+                mediaUrl: src,
+                isVideo: isVideo,
+                timestamp: timestamp,
+                sequenceIndex: idx
+            ))
+        }
+
+        return snaps
     }
 
     private func extractJSONArrayAfterKey(key: String, in text: String) -> [[String: Any]]? {
