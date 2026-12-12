@@ -517,28 +517,44 @@ class VaultViewModel: ObservableObject {
         return docs.appendingPathComponent("accounts.json")
     }
 
+    private let deletedAccountsKey = "SnapVault_DeletedAccounts"
+
+    private func loadDeletedAccounts() -> Set<String> {
+        let arr = UserDefaults.standard.stringArray(forKey: deletedAccountsKey) ?? []
+        return Set(arr.map { $0.lowercased() })
+    }
+
+    private func saveDeletedAccounts(_ set: Set<String>) {
+        UserDefaults.standard.set(Array(set), forKey: deletedAccountsKey)
+    }
+
     func loadAccountsPersistently() {
         var loaded: [SnapAccount] = []
+        let hasBackupFile = FileManager.default.fileExists(atPath: accountsBackupFileURL.path)
+        let hasUDKey = UserDefaults.standard.object(forKey: "SnapVault_Accounts") != nil
 
         if let fileData = try? Data(contentsOf: accountsBackupFileURL),
-           let decoded = try? JSONDecoder().decode([SnapAccount].self, from: fileData),
-           !decoded.isEmpty {
+           let decoded = try? JSONDecoder().decode([SnapAccount].self, from: fileData) {
             loaded = decoded
-        } else if let udData = UserDefaults.standard.data(forKey: "SnapVault_Accounts"),
-                  let decoded = try? JSONDecoder().decode([SnapAccount].self, from: udData),
-                  !decoded.isEmpty {
+        } else if !hasBackupFile,
+                  let udData = UserDefaults.standard.data(forKey: "SnapVault_Accounts"),
+                  let decoded = try? JSONDecoder().decode([SnapAccount].self, from: udData) {
             loaded = decoded
-        } else if let legData = try? Data(contentsOf: legacyAccountsFileURL),
+        } else if !hasBackupFile && !hasUDKey,
+                  let legData = try? Data(contentsOf: legacyAccountsFileURL),
                   let decoded = try? JSONDecoder().decode([SnapAccount].self, from: legData),
                   !decoded.isEmpty {
             loaded = decoded
         }
 
+        let deletedSet = loadDeletedAccounts()
         if let folderNames = try? FileManager.default.contentsOfDirectory(at: baseVaultDirectory, includingPropertiesForKeys: nil) {
             for folderURL in folderNames where folderURL.hasDirectoryPath {
                 let folderUser = folderURL.lastPathComponent
                 guard !folderUser.hasPrefix(".") else { continue }
-                if !loaded.contains(where: { $0.username.lowercased() == folderUser.lowercased() }) {
+                let lower = folderUser.lowercased()
+                guard !deletedSet.contains(lower) else { continue }
+                if !loaded.contains(where: { $0.username.lowercased() == lower }) {
                     loaded.append(SnapAccount(username: folderUser, category: 0, isSelectedForDownload: true))
                 }
             }
@@ -586,9 +602,11 @@ class VaultViewModel: ObservableObject {
 
         if let data = raw.data(using: .utf8),
            let decoded = try? JSONDecoder().decode([ExportItem].self, from: data) {
+            var deletedSet = loadDeletedAccounts()
             for item in decoded {
                 let clean = item.username.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "")
                 guard !clean.isEmpty else { continue }
+                deletedSet.remove(clean.lowercased())
                 let safeCat = min(max(0, item.category), 2)
                 if let idx = accounts.firstIndex(where: { $0.username.lowercased() == clean.lowercased() }) {
                     accounts[idx].category = safeCat
@@ -597,22 +615,26 @@ class VaultViewModel: ObservableObject {
                     addedCount += 1
                 }
             }
+            saveDeletedAccounts(deletedSet)
             saveAccounts()
             return "تمت استعادة وتحديث الحسابات بنجاح (أضيف \(addedCount) حساب جديد) ✅"
         } else {
             let separators = CharacterSet.newlines.union(.whitespaces).union(CharacterSet(charactersIn: ",;"))
             let lines = raw.components(separatedBy: separators)
+            var deletedSet = loadDeletedAccounts()
             for word in lines {
                 let clean = word.trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(of: "https://www.snapchat.com/add/", with: "")
                     .replacingOccurrences(of: "@", with: "")
                     .replacingOccurrences(of: "/", with: "")
                 guard clean.count >= 2 else { continue }
+                deletedSet.remove(clean.lowercased())
                 if !accounts.contains(where: { $0.username.lowercased() == clean.lowercased() }) {
                     accounts.append(SnapAccount(username: clean, category: 0, isSelectedForDownload: true))
                     addedCount += 1
                 }
             }
+            saveDeletedAccounts(deletedSet)
             saveAccounts()
             return addedCount > 0 ? "تم استيراد \(addedCount) حساب من النص بنجاح ✅" : "لم يتم العثور على حسابات جديدة للاستيراد"
         }
@@ -654,14 +676,21 @@ class VaultViewModel: ObservableObject {
             appendLog("⚠️ الحساب @\(clean) مضاف مسبقاً")
             return
         }
+        var deletedSet = loadDeletedAccounts()
+        deletedSet.remove(clean.lowercased())
+        saveDeletedAccounts(deletedSet)
         accounts.append(SnapAccount(username: clean, category: category, isSelectedForDownload: true))
         saveAccounts()
         appendLog("✅ تمت إضافة @\(clean) إلى خانة \(category + 1)")
     }
 
     func deleteAccount(_ account: SnapAccount) {
+        let lower = account.username.lowercased()
+        var deletedSet = loadDeletedAccounts()
+        deletedSet.insert(lower)
+        saveDeletedAccounts(deletedSet)
         accounts.removeAll { $0.id == account.id }
-        failedAccounts.removeAll { $0.account.username.lowercased() == account.username.lowercased() }
+        failedAccounts.removeAll { $0.account.username.lowercased() == lower }
         saveAccounts()
     }
 
@@ -1883,7 +1912,8 @@ struct AccountsAndDownloadView: View {
     @ObservedObject var vm: VaultViewModel
     @State private var selectedCategory: Int = 0
     @State private var newUsername: String = ""
-    @State private var isReorderMode: Bool = true
+    @State private var isReorderMode: Bool = false
+    @State private var accountPendingDeletion: SnapAccount? = nil
 
     var currentCategoryAccounts: [SnapAccount] {
         vm.accounts(for: selectedCategory)
@@ -1954,7 +1984,7 @@ struct AccountsAndDownloadView: View {
                                     isReorderMode.toggle()
                                 }
                             } label: {
-                                Label(isReorderMode ? "السحب ☰" : "تفعيل السحب", systemImage: "line.3.horizontal")
+                                Label(isReorderMode ? "السحب مفتوح" : "السحب مقفل", systemImage: isReorderMode ? "lock.open.fill" : "lock.fill")
                                     .font(.caption.bold())
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
@@ -2019,7 +2049,7 @@ struct AccountsAndDownloadView: View {
                                         .disabled(vm.isDownloading)
 
                                         Button {
-                                            vm.deleteAccount(acc)
+                                            accountPendingDeletion = acc
                                         } label: {
                                             Image(systemName: "trash.fill")
                                                 .foregroundColor(.red)
@@ -2039,6 +2069,24 @@ struct AccountsAndDownloadView: View {
                             .background(Color(.secondarySystemBackground))
                             .cornerRadius(12)
                             .padding(.horizontal)
+                            .alert(
+                                "تأكيد حذف الحساب",
+                                isPresented: Binding(
+                                    get: { accountPendingDeletion != nil },
+                                    set: { if !$0 { accountPendingDeletion = nil } }
+                                ),
+                                presenting: accountPendingDeletion
+                            ) { acc in
+                                Button("حذف @\(acc.username)", role: .destructive) {
+                                    vm.deleteAccount(acc)
+                                    accountPendingDeletion = nil
+                                }
+                                Button("إلغاء", role: .cancel) {
+                                    accountPendingDeletion = nil
+                                }
+                            } message: { acc in
+                                Text("هل أنت متأكد من حذف الحساب @\(acc.username) من القائمة؟")
+                            }
                         }
                     }
 
@@ -2361,6 +2409,13 @@ enum MediaOrderMode: Int {
     case allOldestFirst = 2
 }
 
+struct MediaFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
 struct AccountMediaDetailView: View {
     @ObservedObject var vm: VaultViewModel
     let username: String?
@@ -2371,6 +2426,10 @@ struct AccountMediaDetailView: View {
 
     @State private var isSelectionMode: Bool = false
     @State private var selectedItemIDs: Set<String> = []
+    @State private var itemFrames: [String: CGRect] = [:]
+    @State private var isDragSelecting: Bool = false
+    @State private var dragSelectAdding: Bool = true
+    @State private var dragTouchedIDs: Set<String> = []
     @State private var isMergingVideos: Bool = false
     @State private var mergeProgressText: String = ""
     @State private var showDeleteFolderConfirm: Bool = false
@@ -2571,6 +2630,14 @@ struct AccountMediaDetailView: View {
                                 isSelectionMode: isSelectionMode,
                                 isSelected: isSelected
                             )
+                            .background(
+                                GeometryReader { cellGeo in
+                                    Color.clear.preference(
+                                        key: MediaFramePreferenceKey.self,
+                                        value: [item.id: cellGeo.frame(in: .named("mediaGridSpace"))]
+                                    )
+                                }
+                            )
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 if isSelectionMode {
@@ -2603,7 +2670,52 @@ struct AccountMediaDetailView: View {
                             }
                         }
                     }
+                    .coordinateSpace(name: "mediaGridSpace")
+                    .onPreferenceChange(MediaFramePreferenceKey.self) { newFrames in
+                        if isSelectionMode {
+                            itemFrames = newFrames
+                        }
+                    }
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 8, coordinateSpace: .named("mediaGridSpace"))
+                            .onChanged { value in
+                                guard isSelectionMode else { return }
+                                if !isDragSelecting {
+                                    let dx = abs(value.translation.width)
+                                    let dy = abs(value.translation.height)
+                                    guard dx > dy else { return }
+                                    isDragSelecting = true
+                                    dragTouchedIDs.removeAll()
+                                    if let startID = itemFrames.first(where: { $0.value.contains(value.startLocation) })?.key {
+                                        dragSelectAdding = !selectedItemIDs.contains(startID)
+                                        dragTouchedIDs.insert(startID)
+                                        if dragSelectAdding {
+                                            selectedItemIDs.insert(startID)
+                                        } else {
+                                            selectedItemIDs.remove(startID)
+                                        }
+                                    } else {
+                                        dragSelectAdding = true
+                                    }
+                                }
+                                if isDragSelecting,
+                                   let hitID = itemFrames.first(where: { $0.value.contains(value.location) })?.key,
+                                   !dragTouchedIDs.contains(hitID) {
+                                    dragTouchedIDs.insert(hitID)
+                                    if dragSelectAdding {
+                                        selectedItemIDs.insert(hitID)
+                                    } else {
+                                        selectedItemIDs.remove(hitID)
+                                    }
+                                }
+                            }
+                            .onEnded { _ in
+                                isDragSelecting = false
+                                dragTouchedIDs.removeAll()
+                            }
+                    )
                 }
+                .scrollDisabled(isDragSelecting)
                 .background(Color.black)
             }
         }
@@ -2837,14 +2949,42 @@ struct MediaThumbnailCell: View {
 
 // MARK: - 11. مشغل الصور والفيديو
 
+struct ZoomableVideoLayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> PlayerLayerUIView {
+        let view = PlayerLayerUIView()
+        view.backgroundColor = .black
+        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateUIView(_ uiView: PlayerLayerUIView, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+    }
+
+    final class PlayerLayerUIView: UIView {
+        override static var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+}
+
 struct SwipeableMediaPlayerView: View {
     @ObservedObject var vm: VaultViewModel
     let items: [MediaItem]
     let startIndex: Int
     let onClose: () -> Void
 
+    private static let availableSpeeds: [Float] = [0.1, 0.3, 0.5, 1.0, 2.0, 3.0]
+
     @State private var currentIndex: Int
     @State private var isMuted: Bool = false
+    @State private var playbackSpeed: Float = 1.0
+    @State private var isCurrentZoomed: Bool = false
+    @State private var dismissDragOffset: CGFloat = 0
     @State private var saveToast: String? = nil
 
     init(vm: VaultViewModel, items: [MediaItem], startIndex: Int, onClose: @escaping () -> Void) {
@@ -2865,42 +3005,94 @@ struct SwipeableMediaPlayerView: View {
         abs(index - currentIndex) <= 2
     }
 
+    private func speedLabel(_ speed: Float) -> String {
+        if speed == floor(speed) {
+            return String(format: "x%.1f", speed)
+        }
+        return String(format: "x%.1f", speed)
+    }
+
+    private var dismissOpacity: Double {
+        let progress = min(max(0, dismissDragOffset / 320.0), 0.75)
+        return 1.0 - progress
+    }
+
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-
-            if !items.isEmpty {
-                TabView(selection: $currentIndex) {
-                    ForEach(items.indices, id: \.self) { index in
-                        Group {
-                            if isNearCurrentIndex(index) {
-                                SingleMediaPageView(
-                                    item: items[index],
-                                    isCurrentPage: currentIndex == index,
-                                    isMuted: isMuted,
-                                    autoAdvance: vm.autoAdvancePlayer,
-                                    onVideoEnded: {
-                                        if vm.autoAdvancePlayer && currentIndex < items.count - 1 {
-                                            withAnimation {
-                                                currentIndex += 1
-                                            }
-                                        }
-                                    }
-                                )
-                            } else {
-                                Color.black
-                            }
-                        }
-                        .tag(index)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                .environment(\.layoutDirection, .leftToRight)
+            Color.black
+                .opacity(dismissOpacity)
                 .ignoresSafeArea()
-            }
 
             VStack {
-                HStack(spacing: 14) {
+                if !items.isEmpty {
+                    TabView(selection: $currentIndex) {
+                        ForEach(items.indices, id: \.self) { index in
+                            Group {
+                                if isNearCurrentIndex(index) {
+                                    SingleMediaPageView(
+                                        item: items[index],
+                                        isCurrentPage: currentIndex == index,
+                                        isMuted: isMuted,
+                                        playbackSpeed: playbackSpeed,
+                                        autoAdvance: vm.autoAdvancePlayer,
+                                        onZoomChanged: { zoomed in
+                                            if currentIndex == index {
+                                                isCurrentZoomed = zoomed
+                                            }
+                                        },
+                                        onVideoEnded: {
+                                            if vm.autoAdvancePlayer && currentIndex < items.count - 1 {
+                                                withAnimation {
+                                                    currentIndex += 1
+                                                }
+                                            }
+                                        }
+                                    )
+                                } else {
+                                    Color.black
+                                }
+                            }
+                            .tag(index)
+                        }
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: .never))
+                    .environment(\.layoutDirection, .leftToRight)
+                    .ignoresSafeArea()
+                }
+            }
+            .offset(y: dismissDragOffset)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 15)
+                    .onChanged { value in
+                        guard !isCurrentZoomed else { return }
+                        let dy = value.translation.height
+                        let dx = abs(value.translation.width)
+                        if dy > 0 && dy > dx * 1.25 {
+                            dismissDragOffset = dy
+                        }
+                    }
+                    .onEnded { value in
+                        guard !isCurrentZoomed else {
+                            dismissDragOffset = 0
+                            return
+                        }
+                        if value.translation.height > 120 || value.predictedEndTranslation.height > 240 {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                dismissDragOffset = 800
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                onClose()
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                dismissDragOffset = 0
+                            }
+                        }
+                    }
+            )
+
+            VStack {
+                HStack(spacing: 12) {
                     Button {
                         onClose()
                     } label: {
@@ -2923,6 +3115,29 @@ struct SwipeableMediaPlayerView: View {
                     Spacer()
 
                     if let item = currentItem, item.isVideo {
+                        Menu {
+                            ForEach(Self.availableSpeeds, id: \.self) { speed in
+                                Button {
+                                    playbackSpeed = speed
+                                } label: {
+                                    HStack {
+                                        Text(speedLabel(speed))
+                                        if playbackSpeed == speed {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(speedLabel(playbackSpeed))
+                                .font(.caption.bold())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(playbackSpeed == 1.0 ? Color.white.opacity(0.2) : Color.yellow)
+                                .foregroundColor(playbackSpeed == 1.0 ? .white : .black)
+                                .cornerRadius(14)
+                        }
+
                         Button {
                             isMuted.toggle()
                         } label: {
@@ -2992,10 +3207,14 @@ struct SwipeableMediaPlayerView: View {
                     .padding(.vertical, 10)
                     .background(Color.black.opacity(0.65))
                     .cornerRadius(14)
-                    .padding(.bottom, 22)
+                    .padding(.bottom, (item.isVideo ? 68 : 22))
                 }
             }
+            .opacity(dismissOpacity)
             .environment(\.layoutDirection, .rightToLeft)
+        }
+        .onChange(of: currentIndex) { _ in
+            isCurrentZoomed = false
         }
     }
 
@@ -3035,17 +3254,52 @@ struct SingleMediaPageView: View {
     let item: MediaItem
     let isCurrentPage: Bool
     let isMuted: Bool
+    let playbackSpeed: Float
     let autoAdvance: Bool
+    let onZoomChanged: (Bool) -> Void
     let onVideoEnded: () -> Void
 
     @State private var player: AVPlayer? = nil
     @State private var loadedImage: UIImage? = nil
     @State private var endObserver: NSObjectProtocol? = nil
+    @State private var timeObserver: Any? = nil
 
     @State private var isSpeed2x: Bool = false
+    @State private var isPausedByUser: Bool = false
+    @State private var currentTime: Double = 0
+    @State private var duration: Double = 1
+    @State private var isSeeking: Bool = false
 
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var lastPanOffset: CGSize = .zero
+
+    private func clampOffset(_ offset: CGSize, scale: CGFloat, in size: CGSize) -> CGSize {
+        guard scale > 1.0 else { return .zero }
+        let maxX = max(0, (size.width * (scale - 1.0)) / 2.0)
+        let maxY = max(0, (size.height * (scale - 1.0)) / 2.0)
+        return CGSize(
+            width: min(max(offset.width, -maxX), maxX),
+            height: min(max(offset.height, -maxY), maxY)
+        )
+    }
+
+    private func formatSeconds(_ secs: Double) -> String {
+        guard secs.isFinite && secs >= 0 else { return "0:00" }
+        let total = Int(secs)
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private func applyCurrentRate() {
+        guard let player = player else { return }
+        if isPausedByUser && !isSpeed2x {
+            player.pause()
+        } else {
+            player.play()
+            player.rate = isSpeed2x ? 2.0 : playbackSpeed
+        }
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -3055,8 +3309,8 @@ struct SingleMediaPageView: View {
                 Group {
                     if item.isVideo {
                         if let player = player {
-                            VideoPlayer(player: player)
-                                .ignoresSafeArea()
+                            ZoomableVideoLayerView(player: player)
+                                .frame(width: geo.size.width, height: geo.size.height)
                         } else {
                             ProgressView()
                                 .tint(.yellow)
@@ -3067,7 +3321,7 @@ struct SingleMediaPageView: View {
                             Image(uiImage: uiImage)
                                 .resizable()
                                 .scaledToFit()
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .frame(width: geo.size.width, height: geo.size.height)
                         } else {
                             ProgressView()
                                 .tint(.yellow)
@@ -3075,31 +3329,63 @@ struct SingleMediaPageView: View {
                     }
                 }
                 .scaleEffect(zoomScale)
+                .offset(panOffset)
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+                .contentShape(Rectangle())
                 .gesture(
                     MagnificationGesture()
                         .onChanged { val in
-                            let newScale = lastZoomScale * val
-                            zoomScale = min(max(1.0, newScale), 4.5)
+                            let newScale = min(max(1.0, lastZoomScale * val), 6.0)
+                            zoomScale = newScale
+                            panOffset = clampOffset(panOffset, scale: newScale, in: geo.size)
+                            onZoomChanged(newScale > 1.05)
                         }
                         .onEnded { _ in
                             if zoomScale <= 1.05 {
-                                withAnimation(.spring()) {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                                     zoomScale = 1.0
                                     lastZoomScale = 1.0
+                                    panOffset = .zero
+                                    lastPanOffset = .zero
                                 }
+                                onZoomChanged(false)
                             } else {
                                 lastZoomScale = zoomScale
+                                lastPanOffset = panOffset
+                                onZoomChanged(true)
                             }
                         }
                 )
+                .simultaneousGesture(
+                    zoomScale > 1.05 ?
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { val in
+                            let candidate = CGSize(
+                                width: lastPanOffset.width + val.translation.width,
+                                height: lastPanOffset.height + val.translation.height
+                            )
+                            panOffset = clampOffset(candidate, scale: zoomScale, in: geo.size)
+                        }
+                        .onEnded { _ in
+                            lastPanOffset = panOffset
+                        }
+                    : nil
+                )
                 .onTapGesture(count: 2) {
-                    withAnimation(.spring()) {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                         if zoomScale > 1.05 {
                             zoomScale = 1.0
                             lastZoomScale = 1.0
+                            panOffset = .zero
+                            lastPanOffset = .zero
+                            onZoomChanged(false)
                         } else {
-                            zoomScale = 2.4
-                            lastZoomScale = 2.4
+                            zoomScale = 2.5
+                            lastZoomScale = 2.5
+                            panOffset = .zero
+                            lastPanOffset = .zero
+                            onZoomChanged(true)
                         }
                     }
                 }
@@ -3112,10 +3398,11 @@ struct SingleMediaPageView: View {
                             .onLongPressGesture(minimumDuration: 0.15, maximumDistance: 40, pressing: { pressing in
                                 if pressing {
                                     isSpeed2x = true
+                                    player?.play()
                                     player?.rate = 2.0
                                 } else if isSpeed2x {
                                     isSpeed2x = false
-                                    player?.rate = 1.0
+                                    applyCurrentRate()
                                 }
                             }, perform: {})
 
@@ -3128,7 +3415,7 @@ struct SingleMediaPageView: View {
                     VStack {
                         HStack(spacing: 6) {
                             Image(systemName: "forward.fill")
-                            Text("السرعة 2x")
+                            Text("السرعة x2.0")
                                 .font(.subheadline.bold())
                         }
                         .padding(.horizontal, 16)
@@ -3140,6 +3427,53 @@ struct SingleMediaPageView: View {
                         .padding(.top, 64)
 
                         Spacer()
+                    }
+                }
+
+                if item.isVideo && player != nil {
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 10) {
+                            Button {
+                                isPausedByUser.toggle()
+                                applyCurrentRate()
+                            } label: {
+                                Image(systemName: isPausedByUser ? "play.fill" : "pause.fill")
+                                    .font(.system(size: 18))
+                                    .foregroundColor(.white)
+                                    .frame(width: 28, height: 28)
+                            }
+
+                            Text(formatSeconds(currentTime))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.white.opacity(0.9))
+
+                            Slider(
+                                value: Binding(
+                                    get: { min(currentTime, max(duration, 0.01)) },
+                                    set: { newVal in
+                                        currentTime = newVal
+                                        player?.seek(to: CMTime(seconds: newVal, preferredTimescale: 600))
+                                    }
+                                ),
+                                in: 0...max(duration, 0.01),
+                                onEditingChanged: { editing in
+                                    isSeeking = editing
+                                }
+                            )
+                            .tint(.yellow)
+
+                            Text(formatSeconds(duration))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.white.opacity(0.9))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.6))
+                        .cornerRadius(12)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 16)
+                        .environment(\.layoutDirection, .leftToRight)
                     }
                 }
             }
@@ -3154,7 +3488,11 @@ struct SingleMediaPageView: View {
         .onChange(of: isCurrentPage) { active in
             zoomScale = 1.0
             lastZoomScale = 1.0
+            panOffset = .zero
+            lastPanOffset = .zero
             isSpeed2x = false
+            isPausedByUser = false
+            onZoomChanged(false)
 
             if active {
                 activateMedia()
@@ -3164,6 +3502,11 @@ struct SingleMediaPageView: View {
         }
         .onChange(of: isMuted) { muted in
             player?.isMuted = muted
+        }
+        .onChange(of: playbackSpeed) { _ in
+            if isCurrentPage && !isSpeed2x {
+                applyCurrentRate()
+            }
         }
         .onDisappear {
             deactivateVideo()
@@ -3197,13 +3540,30 @@ struct SingleMediaPageView: View {
                         onVideoEnded()
                     } else {
                         avPlayer.seek(to: .zero)
-                        avPlayer.play()
+                        if !isPausedByUser {
+                            avPlayer.play()
+                            avPlayer.rate = isSpeed2x ? 2.0 : playbackSpeed
+                        }
+                    }
+                }
+
+                timeObserver = avPlayer.addPeriodicTimeObserver(
+                    forInterval: CMTime(seconds: 0.1, preferredTimescale: 600),
+                    queue: .main
+                ) { time in
+                    if !isSeeking {
+                        currentTime = max(0, time.seconds)
+                    }
+                    if let itemDur = avPlayer.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
+                        duration = itemDur
                     }
                 }
             }
             player?.isMuted = isMuted
             player?.seek(to: .zero)
-            player?.play()
+            currentTime = 0
+            isPausedByUser = false
+            applyCurrentRate()
         } else if loadedImage == nil {
             loadPhotoOptimized()
         }
@@ -3211,6 +3571,11 @@ struct SingleMediaPageView: View {
 
     private func deactivateVideo() {
         isSpeed2x = false
+        isPausedByUser = false
+        if let tObs = timeObserver {
+            player?.removeTimeObserver(tObs)
+            timeObserver = nil
+        }
         player?.pause()
         if let obs = endObserver {
             NotificationCenter.default.removeObserver(obs)
