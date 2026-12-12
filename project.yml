@@ -18,6 +18,8 @@ targets:
           - UIInterfaceOrientationPortrait
         NSFaceIDUsageDescription: لحماية المحفوظات ببصمة الوجه
         NSPhotoLibraryAddUsageDescription: لحفظ المقاطع المختارة في ألبوم الصور
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UIBackgroundModes:
           - audio
           - fetch

@@ -6,6 +6,7 @@ import Photos
 import UIKit
 import Network
 import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - 1. Models
 
@@ -39,6 +40,29 @@ struct FailedAccountItem: Identifiable, Equatable {
     var id: String { account.username.lowercased() }
     let account: SnapAccount
     let reason: String
+}
+
+struct AccountDownloadStatus: Codable, Equatable {
+    var lastUpdated: TimeInterval
+    var savedCount: Int
+    var failed: Bool
+}
+
+struct AccountsBackupDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+
+    init(data: Data = Data()) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
 }
 
 struct MediaItem: Identifiable, Equatable, Hashable {
@@ -518,6 +542,75 @@ class VaultViewModel: ObservableObject {
     }
 
     private let deletedAccountsKey = "SnapVault_DeletedAccounts"
+    private let accountStatusesKey = "SnapVault_AccountStatuses"
+    private let lastBackupTimeKey = "SnapVault_LastBackupTime"
+
+    @Published var accountStatuses: [String: AccountDownloadStatus] = [:]
+    @Published var lastBackupTimeText: String = "—"
+
+    var isICloudBackupAvailable: Bool {
+        FileManager.default.url(forUbiquityContainerIdentifier: nil) != nil
+    }
+
+    private var publicBackupFileURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("SnapVault_Accounts_Backup.json")
+    }
+
+    private var iCloudBackupFileURL: URL? {
+        guard let root = FileManager.default.url(forUbiquityContainerIdentifier: nil) else { return nil }
+        let dir = root.appendingPathComponent("Documents", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir.appendingPathComponent("SnapVault_Accounts_Backup.json")
+    }
+
+    private func loadAccountStatuses() {
+        if let data = UserDefaults.standard.data(forKey: accountStatusesKey),
+           let decoded = try? JSONDecoder().decode([String: AccountDownloadStatus].self, from: data) {
+            accountStatuses = decoded
+        }
+        let savedBackupTs = UserDefaults.standard.double(forKey: lastBackupTimeKey)
+        if savedBackupTs > 0 {
+            lastBackupTimeText = Self.formatShortTimestamp(savedBackupTs)
+        }
+    }
+
+    private func saveAccountStatuses() {
+        if let data = try? JSONEncoder().encode(accountStatuses) {
+            UserDefaults.standard.set(data, forKey: accountStatusesKey)
+        }
+    }
+
+    func recordAccountStatus(username: String, savedCount: Int, failed: Bool) {
+        let lower = username.lowercased()
+        accountStatuses[lower] = AccountDownloadStatus(
+            lastUpdated: Date().timeIntervalSince1970,
+            savedCount: savedCount,
+            failed: failed
+        )
+        saveAccountStatuses()
+    }
+
+    func todaySavedCount(for username: String) -> Int {
+        let cal = Calendar.current
+        return mediaItems(for: username).filter { cal.isDateInToday($0.creationDate) }.count
+    }
+
+    static func formatRelativeTime(_ timestamp: TimeInterval) -> String {
+        let diff = max(0, Date().timeIntervalSince1970 - timestamp)
+        if diff < 60 { return "الآن" }
+        if diff < 3600 { return "قبل \(Int(diff / 60)) د" }
+        if diff < 86400 { return "قبل \(Int(diff / 3600)) س" }
+        return formatShortTimestamp(timestamp)
+    }
+
+    static func formatShortTimestamp(_ timestamp: TimeInterval) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy/MM/dd HH:mm"
+        return df.string(from: Date(timeIntervalSince1970: timestamp))
+    }
 
     private func loadDeletedAccounts() -> Set<String> {
         let arr = UserDefaults.standard.stringArray(forKey: deletedAccountsKey) ?? []
@@ -529,6 +622,7 @@ class VaultViewModel: ObservableObject {
     }
 
     func loadAccountsPersistently() {
+        loadAccountStatuses()
         var loaded: [SnapAccount] = []
         let hasBackupFile = FileManager.default.fileExists(atPath: accountsBackupFileURL.path)
         let hasUDKey = UserDefaults.standard.object(forKey: "SnapVault_Accounts") != nil
@@ -564,10 +658,76 @@ class VaultViewModel: ObservableObject {
         saveAccounts()
     }
 
+    func makeAccountsBackupJSONData() -> Data {
+        struct ExportItem: Codable {
+            let username: String
+            let category: Int
+            let isSelected: Bool
+        }
+        let items = accounts.map {
+            ExportItem(username: $0.username, category: $0.category, isSelected: $0.isSelectedForDownload)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return (try? encoder.encode(items)) ?? Data()
+    }
+
+    func restoreAccountsFromJSONData(_ data: Data) -> String {
+        struct ExportItem: Codable {
+            let username: String
+            let category: Int
+            let isSelected: Bool?
+            let isSelectedForDownload: Bool?
+        }
+
+        var addedCount = 0
+        var updatedCount = 0
+        let decodedItems: [ExportItem]
+        if let arr = try? JSONDecoder().decode([ExportItem].self, from: data) {
+            decodedItems = arr
+        } else {
+            return "ملف النسخة الاحتياطية غير صالح أو تالف."
+        }
+
+        var deletedSet = loadDeletedAccounts()
+        for item in decodedItems {
+            let clean = item.username
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "https://www.snapchat.com/add/", with: "")
+                .replacingOccurrences(of: "@", with: "")
+                .replacingOccurrences(of: "/", with: "")
+            guard !clean.isEmpty else { continue }
+            deletedSet.remove(clean.lowercased())
+            let safeCat = min(max(0, item.category), 2)
+            let selectedVal = item.isSelected ?? item.isSelectedForDownload ?? true
+            if let idx = accounts.firstIndex(where: { $0.username.lowercased() == clean.lowercased() }) {
+                accounts[idx].category = safeCat
+                accounts[idx].isSelectedForDownload = selectedVal
+                updatedCount += 1
+            } else {
+                accounts.append(SnapAccount(username: clean, category: safeCat, isSelectedForDownload: selectedVal))
+                addedCount += 1
+            }
+        }
+        saveDeletedAccounts(deletedSet)
+        saveAccounts()
+        return "تمت الاستعادة بنجاح (أضيف \(addedCount)، وحُدّث \(updatedCount) حساب) ✅"
+    }
+
     func saveAccounts() {
         if let encoded = try? JSONEncoder().encode(accounts) {
             UserDefaults.standard.set(encoded, forKey: "SnapVault_Accounts")
             try? encoded.write(to: accountsBackupFileURL, options: .atomic)
+        }
+        let prettyBackup = makeAccountsBackupJSONData()
+        if !prettyBackup.isEmpty {
+            try? prettyBackup.write(to: publicBackupFileURL, options: .atomic)
+            if let iCloudURL = iCloudBackupFileURL {
+                try? prettyBackup.write(to: iCloudURL, options: .atomic)
+            }
+            let nowTs = Date().timeIntervalSince1970
+            UserDefaults.standard.set(nowTs, forKey: lastBackupTimeKey)
+            lastBackupTimeText = Self.formatShortTimestamp(nowTs)
         }
     }
 
@@ -901,6 +1061,7 @@ class VaultViewModel: ObservableObject {
                 switch result {
                 case .success(let savedCount):
                     failedAccounts.removeAll { $0.account.username.lowercased() == acc.username.lowercased() }
+                    recordAccountStatus(username: acc.username, savedCount: savedCount, failed: false)
                     if savedCount > 0 {
                         appendLog("✅ @\(acc.username): تم حفظ \(savedCount) ستوري جديد")
                     } else {
@@ -908,6 +1069,7 @@ class VaultViewModel: ObservableObject {
                     }
                 case .failure(let err):
                     let reason = err.localizedDescription
+                    recordAccountStatus(username: acc.username, savedCount: 0, failed: true)
                     appendLog("❌ خطأ في @\(acc.username): \(reason)")
                     if let existingIdx = failedAccounts.firstIndex(where: { $0.account.username.lowercased() == acc.username.lowercased() }) {
                         failedAccounts[existingIdx] = FailedAccountItem(account: acc, reason: reason)
@@ -1912,11 +2074,24 @@ struct AccountsAndDownloadView: View {
     @ObservedObject var vm: VaultViewModel
     @State private var selectedCategory: Int = 0
     @State private var newUsername: String = ""
+    @State private var searchText: String = ""
     @State private var isReorderMode: Bool = false
     @State private var accountPendingDeletion: SnapAccount? = nil
 
     var currentCategoryAccounts: [SnapAccount] {
         vm.accounts(for: selectedCategory)
+    }
+
+    var filteredCategoryAccounts: [SnapAccount] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+            .lowercased()
+        guard !query.isEmpty else { return currentCategoryAccounts }
+        return currentCategoryAccounts.filter { $0.username.lowercased().contains(query) }
+    }
+
+    var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var currentSelectedCount: Int {
@@ -1956,6 +2131,30 @@ struct AccountsAndDownloadView: View {
                         }
                     }
                     .padding(.horizontal)
+
+                    if !currentCategoryAccounts.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundColor(.secondary)
+                            TextField("ابحث عن حساب في خانة \(selectedCategory + 1)...", text: $searchText)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            if !searchText.isEmpty {
+                                Button {
+                                    searchText = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground))
+                        .cornerRadius(10)
+                        .padding(.horizontal)
+                    }
 
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
@@ -2003,9 +2202,24 @@ struct AccountsAndDownloadView: View {
                                 .background(Color(.secondarySystemBackground))
                                 .cornerRadius(12)
                                 .padding(.horizontal)
+                        } else if filteredCategoryAccounts.isEmpty {
+                            Text("لا توجد نتائج مطابقة للبحث \"\(searchText)\"")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 24)
+                                .background(Color(.secondarySystemBackground))
+                                .cornerRadius(12)
+                                .padding(.horizontal)
                         } else {
                             List {
-                                ForEach(currentCategoryAccounts) { acc in
+                                ForEach(filteredCategoryAccounts) { acc in
+                                    let status = vm.accountStatuses[acc.username.lowercased()]
+                                    let todayCount = vm.todaySavedCount(for: acc.username)
+                                    let dotColor: Color = {
+                                        guard let s = status else { return Color.gray.opacity(0.45) }
+                                        return s.failed ? .red : .green
+                                    }()
                                     HStack(spacing: 10) {
                                         Button {
                                             vm.toggleAccountSelection(acc)
@@ -2016,10 +2230,36 @@ struct AccountsAndDownloadView: View {
                                         }
                                         .buttonStyle(.borderless)
 
-                                        Text("@\(acc.username)")
-                                            .font(.body.weight(.semibold))
-                                            .foregroundColor(acc.isSelectedForDownload ? .primary : .secondary)
-                                            .strikethrough(!acc.isSelectedForDownload, color: .secondary)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Circle()
+                                                    .fill(dotColor)
+                                                    .frame(width: 8, height: 8)
+                                                Text("@\(acc.username)")
+                                                    .font(.body.weight(.semibold))
+                                                    .foregroundColor(acc.isSelectedForDownload ? .primary : .secondary)
+                                                    .strikethrough(!acc.isSelectedForDownload, color: .secondary)
+                                            }
+                                            if let s = status {
+                                                if s.failed {
+                                                    Text("فشل آخر تحديث • \(VaultViewModel.formatRelativeTime(s.lastUpdated))")
+                                                        .font(.caption2)
+                                                        .foregroundColor(.red)
+                                                } else {
+                                                    Text("آخر تحديث: \(VaultViewModel.formatRelativeTime(s.lastUpdated)) • اليوم: \(todayCount)")
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                }
+                                            } else if todayCount > 0 {
+                                                Text("محفوظ اليوم: \(todayCount)")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                            } else {
+                                                Text("لم يتم التحميل بعد")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary.opacity(0.7))
+                                            }
+                                        }
 
                                         Spacer()
 
@@ -2060,12 +2300,13 @@ struct AccountsAndDownloadView: View {
                                     .padding(.vertical, 2)
                                 }
                                 .onMove { source, destination in
+                                    guard !isSearching else { return }
                                     vm.moveAccounts(in: selectedCategory, from: source, to: destination)
                                 }
                             }
                             .listStyle(.plain)
-                            .environment(\.editMode, .constant(isReorderMode ? .active : .inactive))
-                            .frame(height: CGFloat(currentCategoryAccounts.count * 56 + 12))
+                            .environment(\.editMode, .constant((isReorderMode && !isSearching) ? .active : .inactive))
+                            .frame(height: CGFloat(filteredCategoryAccounts.count * 66 + 12))
                             .background(Color(.secondarySystemBackground))
                             .cornerRadius(12)
                             .padding(.horizontal)
@@ -2409,6 +2650,12 @@ enum MediaOrderMode: Int {
     case allOldestFirst = 2
 }
 
+enum MediaTypeFilter: Int {
+    case all = 0
+    case photos = 1
+    case videos = 2
+}
+
 struct MediaFramePreferenceKey: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
@@ -2421,6 +2668,7 @@ struct AccountMediaDetailView: View {
     let username: String?
 
     @State private var orderMode: MediaOrderMode = .allNewestFirst
+    @State private var mediaTypeFilter: MediaTypeFilter = .all
     @State private var filterToday: Bool = false
     @State private var filterYesterday: Bool = false
 
@@ -2441,7 +2689,16 @@ struct AccountMediaDetailView: View {
     @State private var statusAlertMessage: String? = nil
 
     var filteredAndSortedItems: [MediaItem] {
-        let baseItems = (username == nil) ? vm.allIndexedItems : vm.mediaItems(for: username!)
+        let rawItems = (username == nil) ? vm.allIndexedItems : vm.mediaItems(for: username!)
+        let baseItems: [MediaItem]
+        switch mediaTypeFilter {
+        case .all:
+            baseItems = rawItems
+        case .photos:
+            baseItems = rawItems.filter { !$0.isVideo }
+        case .videos:
+            baseItems = rawItems.filter { $0.isVideo }
+        }
         let cal = Calendar.current
 
         if orderMode == .todayStoryOrder {
@@ -2496,6 +2753,50 @@ struct AccountMediaDetailView: View {
                     Text("الكل (الأقدم ⬆️)").tag(MediaOrderMode.allOldestFirst)
                 }
                 .pickerStyle(.segmented)
+
+                HStack(spacing: 8) {
+                    Text("النوع:")
+                        .font(.caption.bold())
+                        .foregroundColor(.secondary)
+
+                    Button {
+                        mediaTypeFilter = .all
+                    } label: {
+                        Text("الكل")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(mediaTypeFilter == .all ? Color.yellow : Color(.secondarySystemBackground))
+                            .foregroundColor(mediaTypeFilter == .all ? .black : .primary)
+                            .cornerRadius(8)
+                    }
+
+                    Button {
+                        mediaTypeFilter = .photos
+                    } label: {
+                        Label("صور", systemImage: "photo")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(mediaTypeFilter == .photos ? Color.orange : Color(.secondarySystemBackground))
+                            .foregroundColor(mediaTypeFilter == .photos ? .white : .primary)
+                            .cornerRadius(8)
+                    }
+
+                    Button {
+                        mediaTypeFilter = .videos
+                    } label: {
+                        Label("فيديو", systemImage: "video.fill")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(mediaTypeFilter == .videos ? Color.purple : Color(.secondarySystemBackground))
+                            .foregroundColor(mediaTypeFilter == .videos ? .white : .primary)
+                            .cornerRadius(8)
+                    }
+
+                    Spacer()
+                }
 
                 if orderMode != .todayStoryOrder {
                     HStack(spacing: 8) {
@@ -3732,6 +4033,9 @@ struct SettingsScreenView: View {
     @State private var alertTitle: String = ""
     @State private var alertMessage: String = ""
     @State private var showAlert: Bool = false
+    @State private var showBackupExporter: Bool = false
+    @State private var showBackupImporter: Bool = false
+    @State private var backupDocument = AccountsBackupDocument()
 
     private var hasUnsavedChanges: Bool {
         let cal = Calendar.current
@@ -3768,6 +4072,33 @@ struct SettingsScreenView: View {
                 }
 
                 Section(header: Text("نسخ واستعادة الحسابات (\(vm.accounts.count) حساب)")) {
+                    HStack {
+                        Image(systemName: vm.isICloudBackupAvailable ? "icloud.fill" : "folder.fill")
+                            .foregroundColor(vm.isICloudBackupAvailable ? .blue : .yellow)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(vm.isICloudBackupAvailable ? "نسخ تلقائي مفعّل (iCloud + الملفات)" : "نسخ تلقائي مفعّل (مجلد الملفات)")
+                                .font(.caption.bold())
+                            Text("آخر نسخة: \(vm.lastBackupTimeText)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Button {
+                        backupDocument = AccountsBackupDocument(data: vm.makeAccountsBackupJSONData())
+                        showBackupExporter = true
+                    } label: {
+                        Label("حفظ نسخة احتياطية في الملفات / iCloud", systemImage: "square.and.arrow.up.fill")
+                            .foregroundColor(.blue)
+                    }
+
+                    Button {
+                        showBackupImporter = true
+                    } label: {
+                        Label("استعادة نسخة من الملفات / iCloud", systemImage: "folder.badge.plus")
+                            .foregroundColor(.cyan)
+                    }
+
                     Button {
                         alertTitle = "نسخ الحسابات 📋"
                         alertMessage = vm.exportAccountsToClipboard()
@@ -3879,6 +4210,45 @@ struct SettingsScreenView: View {
                 Button("ممتاز", role: .cancel) {}
             } message: {
                 Text(alertMessage)
+            }
+            .fileExporter(
+                isPresented: $showBackupExporter,
+                document: backupDocument,
+                contentType: .json,
+                defaultFilename: "SnapVault_Accounts_Backup"
+            ) { result in
+                switch result {
+                case .success:
+                    alertTitle = "تم الحفظ ✅"
+                    alertMessage = "تم حفظ ملف النسخة الاحتياطية بنجاح في المكان الذي اخترته (الملفات / iCloud)."
+                case .failure(let err):
+                    alertTitle = "تعذر الحفظ"
+                    alertMessage = err.localizedDescription
+                }
+                showAlert = true
+            }
+            .fileImporter(
+                isPresented: $showBackupImporter,
+                allowedContentTypes: [.json],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    let secured = url.startAccessingSecurityScopedResource()
+                    defer { if secured { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url) {
+                        alertTitle = "استعادة النسخة الاحتياطية"
+                        alertMessage = vm.restoreAccountsFromJSONData(data)
+                    } else {
+                        alertTitle = "تعذر القراءة"
+                        alertMessage = "لم يتمكن التطبيق من قراءة الملف المحدد."
+                    }
+                case .failure(let err):
+                    alertTitle = "تعذرت الاستعادة"
+                    alertMessage = err.localizedDescription
+                }
+                showAlert = true
             }
         }
     }
