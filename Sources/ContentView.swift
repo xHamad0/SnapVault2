@@ -2429,7 +2429,10 @@ struct AccountMediaDetailView: View {
     @State private var itemFrames: [String: CGRect] = [:]
     @State private var isDragSelecting: Bool = false
     @State private var dragSelectAdding: Bool = true
-    @State private var dragTouchedIDs: Set<String> = []
+    @State private var dragAnchorIndex: Int? = nil
+    @State private var dragBaseSelectedIDs: Set<String> = []
+    @State private var dragAutoScrollTimer: Timer? = nil
+    @State private var dragAutoScrollDirection: Int = 0
     @State private var isMergingVideos: Bool = false
     @State private var mergeProgressText: String = ""
     @State private var showDeleteFolderConfirm: Bool = false
@@ -2620,103 +2623,130 @@ struct AccountMediaDetailView: View {
                     .foregroundColor(.secondary)
                 Spacer()
             } else {
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 1.5) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            let isSelected = selectedItemIDs.contains(item.id)
-                            MediaThumbnailCell(
-                                item: item,
-                                showUsernameBadge: username == nil,
-                                isSelectionMode: isSelectionMode,
-                                isSelected: isSelected
-                            )
-                            .background(
-                                GeometryReader { cellGeo in
-                                    Color.clear.preference(
-                                        key: MediaFramePreferenceKey.self,
-                                        value: [item.id: cellGeo.frame(in: .named("mediaGridSpace"))]
+                GeometryReader { viewportGeo in
+                    ScrollViewReader { scrollProxy in
+                        ScrollView {
+                            LazyVGrid(columns: columns, spacing: 1.5) {
+                                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                    let isSelected = selectedItemIDs.contains(item.id)
+                                    MediaThumbnailCell(
+                                        item: item,
+                                        showUsernameBadge: username == nil,
+                                        isSelectionMode: isSelectionMode,
+                                        isSelected: isSelected
                                     )
-                                }
-                            )
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if isSelectionMode {
-                                    if isSelected {
-                                        selectedItemIDs.remove(item.id)
-                                    } else {
-                                        selectedItemIDs.insert(item.id)
-                                    }
-                                } else {
-                                    activePlayerSession = PlayerSession(items: items, startIndex: index)
-                                }
-                            }
-                            .contextMenu {
-                                Button {
-                                    saveToCameraRoll(item)
-                                } label: {
-                                    Label("حفظ في ألبوم الكاميرا", systemImage: "square.and.arrow.down")
-                                }
-                                Button {
-                                    isSelectionMode = true
-                                    selectedItemIDs.insert(item.id)
-                                } label: {
-                                    Label("تحديد متعدد", systemImage: "checkmark.circle")
-                                }
-                                Button(role: .destructive) {
-                                    vm.deleteMediaItem(item)
-                                } label: {
-                                    Label("حذف من الخزنة", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                    .coordinateSpace(name: "mediaGridSpace")
-                    .onPreferenceChange(MediaFramePreferenceKey.self) { newFrames in
-                        if isSelectionMode {
-                            itemFrames = newFrames
-                        }
-                    }
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 8, coordinateSpace: .named("mediaGridSpace"))
-                            .onChanged { value in
-                                guard isSelectionMode else { return }
-                                if !isDragSelecting {
-                                    let dx = abs(value.translation.width)
-                                    let dy = abs(value.translation.height)
-                                    guard dx > dy else { return }
-                                    isDragSelecting = true
-                                    dragTouchedIDs.removeAll()
-                                    if let startID = itemFrames.first(where: { $0.value.contains(value.startLocation) })?.key {
-                                        dragSelectAdding = !selectedItemIDs.contains(startID)
-                                        dragTouchedIDs.insert(startID)
-                                        if dragSelectAdding {
-                                            selectedItemIDs.insert(startID)
-                                        } else {
-                                            selectedItemIDs.remove(startID)
+                                    .id(item.id)
+                                    .background(
+                                        GeometryReader { cellGeo in
+                                            Color.clear.preference(
+                                                key: MediaFramePreferenceKey.self,
+                                                value: [item.id: cellGeo.frame(in: .named("mediaViewportSpace"))]
+                                            )
                                         }
-                                    } else {
-                                        dragSelectAdding = true
+                                    )
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if isSelectionMode {
+                                            if isSelected {
+                                                selectedItemIDs.remove(item.id)
+                                            } else {
+                                                selectedItemIDs.insert(item.id)
+                                            }
+                                        } else {
+                                            activePlayerSession = PlayerSession(items: items, startIndex: index)
+                                        }
                                     }
-                                }
-                                if isDragSelecting,
-                                   let hitID = itemFrames.first(where: { $0.value.contains(value.location) })?.key,
-                                   !dragTouchedIDs.contains(hitID) {
-                                    dragTouchedIDs.insert(hitID)
-                                    if dragSelectAdding {
-                                        selectedItemIDs.insert(hitID)
-                                    } else {
-                                        selectedItemIDs.remove(hitID)
+                                    .contextMenu {
+                                        Button {
+                                            saveToCameraRoll(item)
+                                        } label: {
+                                            Label("حفظ في ألبوم الكاميرا", systemImage: "square.and.arrow.down")
+                                        }
+                                        Button {
+                                            isSelectionMode = true
+                                            selectedItemIDs.insert(item.id)
+                                        } label: {
+                                            Label("تحديد متعدد", systemImage: "checkmark.circle")
+                                        }
+                                        Button(role: .destructive) {
+                                            vm.deleteMediaItem(item)
+                                        } label: {
+                                            Label("حذف من الخزنة", systemImage: "trash")
+                                        }
                                     }
                                 }
                             }
-                            .onEnded { _ in
-                                isDragSelecting = false
-                                dragTouchedIDs.removeAll()
+                            .onPreferenceChange(MediaFramePreferenceKey.self) { newFrames in
+                                if isSelectionMode {
+                                    itemFrames = newFrames
+                                }
                             }
-                    )
+                        }
+                        .coordinateSpace(name: "mediaViewportSpace")
+                        .scrollDisabled(isDragSelecting)
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 8, coordinateSpace: .named("mediaViewportSpace"))
+                                .onChanged { value in
+                                    guard isSelectionMode, !items.isEmpty else { return }
+                                    if !isDragSelecting {
+                                        let dx = abs(value.translation.width)
+                                        let dy = abs(value.translation.height)
+                                        guard dx > dy else { return }
+                                        isDragSelecting = true
+                                        dragBaseSelectedIDs = selectedItemIDs
+                                        if let startID = itemFrames.first(where: { $0.value.contains(value.startLocation) })?.key,
+                                           let startIdx = items.firstIndex(where: { $0.id == startID }) {
+                                            dragAnchorIndex = startIdx
+                                            dragSelectAdding = !selectedItemIDs.contains(startID)
+                                            applyDragRangeSelection(to: startIdx, items: items)
+                                        } else {
+                                            dragAnchorIndex = nil
+                                            dragSelectAdding = true
+                                        }
+                                    }
+
+                                    guard isDragSelecting else { return }
+                                    if let hitID = itemFrames.first(where: { $0.value.contains(value.location) })?.key,
+                                       let hitIdx = items.firstIndex(where: { $0.id == hitID }) {
+                                        if dragAnchorIndex == nil {
+                                            dragAnchorIndex = hitIdx
+                                            dragSelectAdding = !dragBaseSelectedIDs.contains(hitID)
+                                        }
+                                        applyDragRangeSelection(to: hitIdx, items: items)
+                                    }
+
+                                    let edgeThreshold: CGFloat = 95
+                                    let height = viewportGeo.size.height
+                                    let newDir: Int
+                                    if value.location.y > height - edgeThreshold {
+                                        newDir = 1
+                                    } else if value.location.y < edgeThreshold {
+                                        newDir = -1
+                                    } else {
+                                        newDir = 0
+                                    }
+                                    if newDir != dragAutoScrollDirection {
+                                        dragAutoScrollDirection = newDir
+                                        if newDir == 0 {
+                                            stopDragAutoScroll()
+                                        } else {
+                                            startDragAutoScroll(direction: newDir, proxy: scrollProxy, items: items)
+                                        }
+                                    }
+                                }
+                                .onEnded { _ in
+                                    stopDragAutoScroll()
+                                    isDragSelecting = false
+                                    dragAnchorIndex = nil
+                                    dragBaseSelectedIDs.removeAll()
+                                }
+                        )
+                        .background(Color.black)
+                    }
                 }
-                .scrollDisabled(isDragSelecting)
-                .background(Color.black)
+                .onDisappear {
+                    stopDragAutoScroll()
+                }
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -2793,6 +2823,53 @@ struct AccountMediaDetailView: View {
         )) {
             Button("حسناً", role: .cancel) {}
         }
+    }
+
+    private func applyDragRangeSelection(to hitIdx: Int, items: [MediaItem]) {
+        guard let anchor = dragAnchorIndex,
+              items.indices.contains(anchor),
+              items.indices.contains(hitIdx) else { return }
+        let lo = min(anchor, hitIdx)
+        let hi = max(anchor, hitIdx)
+        var updated = dragBaseSelectedIDs
+        for idx in lo...hi {
+            if dragSelectAdding {
+                updated.insert(items[idx].id)
+            } else {
+                updated.remove(items[idx].id)
+            }
+        }
+        selectedItemIDs = updated
+    }
+
+    private func startDragAutoScroll(direction: Int, proxy: ScrollViewProxy, items: [MediaItem]) {
+        stopDragAutoScroll()
+        dragAutoScrollDirection = direction
+        dragAutoScrollTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { _ in
+            Task { @MainActor in
+                guard isDragSelecting, !items.isEmpty else {
+                    stopDragAutoScroll()
+                    return
+                }
+                let visibleIndices = itemFrames.keys.compactMap { id in
+                    items.firstIndex(where: { $0.id == id })
+                }
+                guard let edgeIdx = (direction == 1 ? visibleIndices.max() : visibleIndices.min()) else { return }
+                let targetIdx = min(max(0, edgeIdx + direction * 3), items.count - 1)
+                if targetIdx != edgeIdx {
+                    withAnimation(.linear(duration: 0.08)) {
+                        proxy.scrollTo(items[targetIdx].id, anchor: direction == 1 ? .bottom : .top)
+                    }
+                }
+                applyDragRangeSelection(to: targetIdx, items: items)
+            }
+        }
+    }
+
+    private func stopDragAutoScroll() {
+        dragAutoScrollTimer?.invalidate()
+        dragAutoScrollTimer = nil
+        dragAutoScrollDirection = 0
     }
 
     private func selectedVideosCount(in items: [MediaItem]) -> Int {
@@ -2984,6 +3061,8 @@ struct SwipeableMediaPlayerView: View {
     @State private var isMuted: Bool = false
     @State private var playbackSpeed: Float = 1.0
     @State private var isCurrentZoomed: Bool = false
+    @State private var isCurrentPinching: Bool = false
+    @State private var pageDragOffset: CGFloat = 0
     @State private var dismissDragOffset: CGFloat = 0
     @State private var saveToast: String? = nil
 
@@ -3023,73 +3102,114 @@ struct SwipeableMediaPlayerView: View {
                 .opacity(dismissOpacity)
                 .ignoresSafeArea()
 
-            VStack {
-                if !items.isEmpty {
-                    TabView(selection: $currentIndex) {
+            GeometryReader { pagerGeo in
+                let pageWidth = pagerGeo.size.width
+                ZStack {
+                    if !items.isEmpty {
                         ForEach(items.indices, id: \.self) { index in
-                            Group {
-                                if isNearCurrentIndex(index) {
-                                    SingleMediaPageView(
-                                        item: items[index],
-                                        isCurrentPage: currentIndex == index,
-                                        isMuted: isMuted,
-                                        playbackSpeed: playbackSpeed,
-                                        autoAdvance: vm.autoAdvancePlayer,
-                                        onZoomChanged: { zoomed in
-                                            if currentIndex == index {
-                                                isCurrentZoomed = zoomed
-                                            }
-                                        },
-                                        onVideoEnded: {
-                                            if vm.autoAdvancePlayer && currentIndex < items.count - 1 {
-                                                withAnimation {
-                                                    currentIndex += 1
-                                                }
+                            if abs(index - currentIndex) <= 1 {
+                                SingleMediaPageView(
+                                    item: items[index],
+                                    isCurrentPage: currentIndex == index,
+                                    isMuted: isMuted,
+                                    playbackSpeed: playbackSpeed,
+                                    autoAdvance: vm.autoAdvancePlayer,
+                                    onZoomChanged: { zoomed in
+                                        if currentIndex == index {
+                                            isCurrentZoomed = zoomed
+                                        }
+                                    },
+                                    onPinchStateChanged: { pinching in
+                                        if currentIndex == index {
+                                            isCurrentPinching = pinching
+                                            if pinching {
+                                                pageDragOffset = 0
+                                                dismissDragOffset = 0
                                             }
                                         }
-                                    )
+                                    },
+                                    onVideoEnded: {
+                                        if vm.autoAdvancePlayer && currentIndex < items.count - 1 {
+                                            withAnimation(.easeInOut(duration: 0.25)) {
+                                                currentIndex += 1
+                                            }
+                                        }
+                                    }
+                                )
+                                .frame(width: pageWidth, height: pagerGeo.size.height)
+                                .offset(x: CGFloat(index - currentIndex) * pageWidth + pageDragOffset)
+                            }
+                        }
+                    }
+                }
+                .frame(width: pageWidth, height: pagerGeo.size.height)
+                .clipped()
+                .offset(y: dismissDragOffset)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 22)
+                        .onChanged { value in
+                            guard !isCurrentZoomed && !isCurrentPinching else {
+                                pageDragOffset = 0
+                                dismissDragOffset = 0
+                                return
+                            }
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            if dismissDragOffset > 0 || (dy > 0 && dy > abs(dx) * 1.4 && pageDragOffset == 0) {
+                                dismissDragOffset = max(0, dy)
+                            } else if abs(dx) > abs(dy) * 1.5 && abs(dx) > 25 {
+                                let isAtStart = (currentIndex == 0 && dx > 0)
+                                let isAtEnd = (currentIndex == items.count - 1 && dx < 0)
+                                pageDragOffset = (isAtStart || isAtEnd) ? (dx * 0.25) : (dx * 0.85)
+                            }
+                        }
+                        .onEnded { value in
+                            guard !isCurrentZoomed && !isCurrentPinching else {
+                                pageDragOffset = 0
+                                dismissDragOffset = 0
+                                return
+                            }
+                            if dismissDragOffset > 0 {
+                                if value.translation.height > 130 || value.predictedEndTranslation.height > 260 {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        dismissDragOffset = pagerGeo.size.height + 100
+                                    }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                        onClose()
+                                    }
                                 } else {
-                                    Color.black
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                        dismissDragOffset = 0
+                                    }
+                                }
+                                pageDragOffset = 0
+                                return
+                            }
+
+                            let moveThreshold = pageWidth * 0.32
+                            let predictedThreshold = pageWidth * 0.60
+                            if (pageDragOffset < -moveThreshold || value.predictedEndTranslation.width < -predictedThreshold),
+                               currentIndex < items.count - 1 {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
+                                    currentIndex += 1
+                                    pageDragOffset = 0
+                                }
+                            } else if (pageDragOffset > moveThreshold || value.predictedEndTranslation.width > predictedThreshold),
+                                      currentIndex > 0 {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
+                                    currentIndex -= 1
+                                    pageDragOffset = 0
+                                }
+                            } else {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                    pageDragOffset = 0
                                 }
                             }
-                            .tag(index)
                         }
-                    }
-                    .tabViewStyle(.page(indexDisplayMode: .never))
-                    .environment(\.layoutDirection, .leftToRight)
-                    .ignoresSafeArea()
-                }
+                )
             }
-            .offset(y: dismissDragOffset)
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 15)
-                    .onChanged { value in
-                        guard !isCurrentZoomed else { return }
-                        let dy = value.translation.height
-                        let dx = abs(value.translation.width)
-                        if dy > 0 && dy > dx * 1.25 {
-                            dismissDragOffset = dy
-                        }
-                    }
-                    .onEnded { value in
-                        guard !isCurrentZoomed else {
-                            dismissDragOffset = 0
-                            return
-                        }
-                        if value.translation.height > 120 || value.predictedEndTranslation.height > 240 {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                dismissDragOffset = 800
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                                onClose()
-                            }
-                        } else {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                                dismissDragOffset = 0
-                            }
-                        }
-                    }
-            )
+            .environment(\.layoutDirection, .leftToRight)
+            .ignoresSafeArea()
 
             VStack {
                 HStack(spacing: 12) {
@@ -3257,6 +3377,7 @@ struct SingleMediaPageView: View {
     let playbackSpeed: Float
     let autoAdvance: Bool
     let onZoomChanged: (Bool) -> Void
+    let onPinchStateChanged: (Bool) -> Void
     let onVideoEnded: () -> Void
 
     @State private var player: AVPlayer? = nil
@@ -3293,11 +3414,12 @@ struct SingleMediaPageView: View {
 
     private func applyCurrentRate() {
         guard let player = player else { return }
+        let targetRate: Float = isSpeed2x ? 2.0 : playbackSpeed
+        player.defaultRate = targetRate
         if isPausedByUser && !isSpeed2x {
             player.pause()
         } else {
-            player.play()
-            player.rate = isSpeed2x ? 2.0 : playbackSpeed
+            player.playImmediately(atRate: targetRate)
         }
     }
 
@@ -3336,12 +3458,14 @@ struct SingleMediaPageView: View {
                 .gesture(
                     MagnificationGesture()
                         .onChanged { val in
+                            onPinchStateChanged(true)
                             let newScale = min(max(1.0, lastZoomScale * val), 6.0)
                             zoomScale = newScale
                             panOffset = clampOffset(panOffset, scale: newScale, in: geo.size)
                             onZoomChanged(newScale > 1.05)
                         }
                         .onEnded { _ in
+                            onPinchStateChanged(false)
                             if zoomScale <= 1.05 {
                                 withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                                     zoomScale = 1.0
@@ -3398,8 +3522,7 @@ struct SingleMediaPageView: View {
                             .onLongPressGesture(minimumDuration: 0.15, maximumDistance: 40, pressing: { pressing in
                                 if pressing {
                                     isSpeed2x = true
-                                    player?.play()
-                                    player?.rate = 2.0
+                                    player?.playImmediately(atRate: 2.0)
                                 } else if isSpeed2x {
                                     isSpeed2x = false
                                     applyCurrentRate()
@@ -3503,9 +3626,10 @@ struct SingleMediaPageView: View {
         .onChange(of: isMuted) { muted in
             player?.isMuted = muted
         }
-        .onChange(of: playbackSpeed) { _ in
-            if isCurrentPage && !isSpeed2x {
-                applyCurrentRate()
+        .onChange(of: playbackSpeed) { newSpeed in
+            player?.defaultRate = newSpeed
+            if isCurrentPage && !isSpeed2x && !isPausedByUser {
+                player?.playImmediately(atRate: newSpeed)
             }
         }
         .onDisappear {
@@ -3527,7 +3651,9 @@ struct SingleMediaPageView: View {
         if item.isVideo {
             if player == nil {
                 let playerItem = AVPlayerItem(url: item.url)
+                playerItem.audioTimePitchAlgorithm = .timeDomain
                 let avPlayer = AVPlayer(playerItem: playerItem)
+                avPlayer.defaultRate = playbackSpeed
                 avPlayer.isMuted = isMuted
                 player = avPlayer
 
@@ -3541,8 +3667,7 @@ struct SingleMediaPageView: View {
                     } else {
                         avPlayer.seek(to: .zero)
                         if !isPausedByUser {
-                            avPlayer.play()
-                            avPlayer.rate = isSpeed2x ? 2.0 : playbackSpeed
+                            avPlayer.playImmediately(atRate: isSpeed2x ? 2.0 : playbackSpeed)
                         }
                     }
                 }
