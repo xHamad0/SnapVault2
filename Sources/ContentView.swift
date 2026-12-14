@@ -3363,6 +3363,7 @@ struct SwipeableMediaPlayerView: View {
     @State private var playbackSpeed: Float = 1.0
     @State private var isCurrentZoomed: Bool = false
     @State private var isCurrentPinching: Bool = false
+    @State private var isCurrentSeeking: Bool = false
     @State private var pageDragOffset: CGFloat = 0
     @State private var dismissDragOffset: CGFloat = 0
     @State private var saveToast: String? = nil
@@ -3429,6 +3430,15 @@ struct SwipeableMediaPlayerView: View {
                                             }
                                         }
                                     },
+                                    onSeekingStateChanged: { seeking in
+                                        if currentIndex == index {
+                                            isCurrentSeeking = seeking
+                                            if seeking {
+                                                pageDragOffset = 0
+                                                dismissDragOffset = 0
+                                            }
+                                        }
+                                    },
                                     onVideoEnded: {
                                         if vm.autoAdvancePlayer && currentIndex < items.count - 1 {
                                             withAnimation(.easeInOut(duration: 0.25)) {
@@ -3449,7 +3459,7 @@ struct SwipeableMediaPlayerView: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 22)
                         .onChanged { value in
-                            guard !isCurrentZoomed && !isCurrentPinching else {
+                            guard !isCurrentZoomed && !isCurrentPinching && !isCurrentSeeking else {
                                 pageDragOffset = 0
                                 dismissDragOffset = 0
                                 return
@@ -3465,7 +3475,7 @@ struct SwipeableMediaPlayerView: View {
                             }
                         }
                         .onEnded { value in
-                            guard !isCurrentZoomed && !isCurrentPinching else {
+                            guard !isCurrentZoomed && !isCurrentPinching && !isCurrentSeeking else {
                                 pageDragOffset = 0
                                 dismissDragOffset = 0
                                 return
@@ -3636,6 +3646,7 @@ struct SwipeableMediaPlayerView: View {
         }
         .onChange(of: currentIndex) { _ in
             isCurrentZoomed = false
+            isCurrentSeeking = false
         }
     }
 
@@ -3679,6 +3690,7 @@ struct SingleMediaPageView: View {
     let autoAdvance: Bool
     let onZoomChanged: (Bool) -> Void
     let onPinchStateChanged: (Bool) -> Void
+    let onSeekingStateChanged: (Bool) -> Void
     let onVideoEnded: () -> Void
 
     @State private var player: AVPlayer? = nil
@@ -3691,6 +3703,7 @@ struct SingleMediaPageView: View {
     @State private var currentTime: Double = 0
     @State private var duration: Double = 1
     @State private var isSeeking: Bool = false
+    @State private var wasPlayingBeforeSeek: Bool = true
 
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
@@ -3877,12 +3890,31 @@ struct SingleMediaPageView: View {
                                     get: { min(currentTime, max(duration, 0.01)) },
                                     set: { newVal in
                                         currentTime = newVal
-                                        player?.seek(to: CMTime(seconds: newVal, preferredTimescale: 600))
+                                        let target = CMTime(seconds: newVal, preferredTimescale: 600)
+                                        player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
                                     }
                                 ),
                                 in: 0...max(duration, 0.01),
                                 onEditingChanged: { editing in
-                                    isSeeking = editing
+                                    if editing {
+                                        if !isSeeking {
+                                            wasPlayingBeforeSeek = !isPausedByUser
+                                            isSeeking = true
+                                            onSeekingStateChanged(true)
+                                            player?.pause()
+                                        }
+                                    } else {
+                                        let target = CMTime(seconds: currentTime, preferredTimescale: 600)
+                                        player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                                            Task { @MainActor in
+                                                isSeeking = false
+                                                onSeekingStateChanged(false)
+                                                if wasPlayingBeforeSeek && !isPausedByUser {
+                                                    applyCurrentRate()
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             )
                             .tint(.yellow)
