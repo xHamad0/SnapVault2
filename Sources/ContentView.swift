@@ -194,13 +194,18 @@ final class ThumbnailCacheManager: @unchecked Sendable {
         return durationCache[id]
     }
 
-    func setDuration(_ dur: String, for id: String) {
+    private func setDuration(_ dur: String, for id: String) {
         lock.lock()
         durationCache[id] = dur
         let snapshot = durationCache
         lock.unlock()
-        if snapshot.count % 15 == 0, let encoded = try? JSONEncoder().encode(snapshot) {
-            try? encoded.write(to: durationFileURL, options: .atomic)
+        if snapshot.count % 30 == 0 {
+            let fileURL = durationFileURL
+            DispatchQueue.global(qos: .utility).async {
+                if let encoded = try? JSONEncoder().encode(snapshot) {
+                    try? encoded.write(to: fileURL, options: .atomic)
+                }
+            }
         }
     }
 
@@ -475,6 +480,7 @@ class VaultViewModel: ObservableObject {
     @Published var isIndexingMedia: Bool = false
 
     private var downloadedSnapIDsByUser: [String: Set<String>] = [:]
+    private var todayCountByUser: [String: Int] = [:]
 
     private lazy var downloadSession: URLSession = {
         let config = URLSessionConfiguration.default
@@ -505,6 +511,7 @@ class VaultViewModel: ObservableObject {
     @Published var startVideosMuted: Bool = false
     @Published var hapticOnComplete: Bool = true
     @Published var hideEmptyFolders: Bool = false
+    @Published var playerEngineMode: Int = 0
 
     @Published var isUnlocked: Bool = true
 
@@ -594,8 +601,7 @@ class VaultViewModel: ObservableObject {
     }
 
     func todaySavedCount(for username: String) -> Int {
-        let cal = Calendar.current
-        return mediaItems(for: username).filter { cal.isDateInToday($0.creationDate) }.count
+        todayCountByUser[username.lowercased()] ?? 0
     }
 
     static func formatRelativeTime(_ timestamp: TimeInterval) -> String {
@@ -899,6 +905,7 @@ class VaultViewModel: ObservableObject {
         startVideosMuted = d.bool(forKey: "SV_StartVideosMuted")
         hapticOnComplete = d.object(forKey: "SV_HapticOnComplete") == nil ? true : d.bool(forKey: "SV_HapticOnComplete")
         hideEmptyFolders = d.bool(forKey: "SV_HideEmptyFolders")
+        playerEngineMode = d.integer(forKey: "SV_PlayerEngineMode")
     }
 
     func applyAndSaveSettings(
@@ -914,7 +921,8 @@ class VaultViewModel: ObservableObject {
         autoAdvance: Bool,
         startMuted: Bool,
         haptic: Bool,
-        hideEmpty: Bool
+        hideEmpty: Bool,
+        playerEngine: Int
     ) {
         self.autoDownloadEnabled = autoDownload
         self.autoDownloadHour = hour
@@ -929,6 +937,7 @@ class VaultViewModel: ObservableObject {
         self.startVideosMuted = startMuted
         self.hapticOnComplete = haptic
         self.hideEmptyFolders = hideEmpty
+        self.playerEngineMode = playerEngine
 
         let d = UserDefaults.standard
         d.set(autoDownload, forKey: "SV_AutoDownloadEnabled")
@@ -944,6 +953,7 @@ class VaultViewModel: ObservableObject {
         d.set(startMuted, forKey: "SV_StartVideosMuted")
         d.set(haptic, forKey: "SV_HapticOnComplete")
         d.set(hideEmpty, forKey: "SV_HideEmptyFolders")
+        d.set(playerEngine, forKey: "SV_PlayerEngineMode")
 
         d.removeObject(forKey: lastAutoDownloadDateKey)
         appendLog("💾 تم حفظ واعتماد جميع الإعدادات الجديدة بنجاح")
@@ -1113,6 +1123,8 @@ class VaultViewModel: ObservableObject {
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 40
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("no-cache, no-store, must-revalidate", forHTTPHeaderField: "Cache-Control")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue("ar-SA,ar;q=0.9,en-US;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
@@ -1157,6 +1169,7 @@ class VaultViewModel: ObservableObject {
             let folderURL = accountFolder(for: username)
             var knownIDs = existingSnapIDs(for: username)
             var savedCount = 0
+            var failedMediaCount = 0
             var newlyAddedItems: [MediaItem] = []
 
             for snap in snaps {
@@ -1174,7 +1187,10 @@ class VaultViewModel: ObservableObject {
                 let fileName = String(format: "%.3f_%@.%@", preciseTimestamp, safeID, ext)
                 let fileURL = folderURL.appendingPathComponent(fileName)
 
-                if FileManager.default.fileExists(atPath: fileURL.path) {
+                if FileManager.default.fileExists(atPath: fileURL.path),
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+                   let existingSize = attrs[.size] as? Int64,
+                   existingSize > 0 {
                     knownIDs.insert(safeID)
                     continue
                 }
@@ -1183,8 +1199,22 @@ class VaultViewModel: ObservableObject {
                 var mediaReq = URLRequest(url: mediaURL)
                 mediaReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
 
-                let (mediaData, mediaResp) = try await downloadSession.data(for: mediaReq)
-                if let httpMedia = mediaResp as? HTTPURLResponse, httpMedia.statusCode == 200, !mediaData.isEmpty {
+                var downloadedData: Data? = nil
+                for attempt in 0..<2 {
+                    if Task.isCancelled { break }
+                    if let (mData, mResp) = try? await downloadSession.data(for: mediaReq),
+                       let httpMedia = mResp as? HTTPURLResponse,
+                       httpMedia.statusCode == 200,
+                       !mData.isEmpty {
+                        downloadedData = mData
+                        break
+                    }
+                    if attempt == 0 {
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                    }
+                }
+
+                if let mediaData = downloadedData {
                     try mediaData.write(to: fileURL, options: .atomic)
                     let snapDate = Date(timeIntervalSince1970: preciseTimestamp)
                     try? FileManager.default.setAttributes(
@@ -1206,6 +1236,8 @@ class VaultViewModel: ObservableObject {
                         fileSize: Int64(mediaData.count)
                     )
                     newlyAddedItems.append(newItem)
+                } else {
+                    failedMediaCount += 1
                 }
             }
 
@@ -1213,6 +1245,10 @@ class VaultViewModel: ObservableObject {
 
             if !newlyAddedItems.isEmpty {
                 insertNewItemsIntoIndex(newlyAddedItems, for: username)
+            }
+
+            if savedCount == 0 && failedMediaCount > 0 {
+                return .failure(NSError(domain: "SnapVault", code: 4, userInfo: [NSLocalizedDescriptionKey: "تعذر تنزيل \(failedMediaCount) ستوري (أعد المحاولة)"]))
             }
 
             return .success(savedCount)
@@ -1786,7 +1822,9 @@ class VaultViewModel: ObservableObject {
             var userMap: [String: [MediaItem]] = [:]
             var allItems: [MediaItem] = []
             var snapIDMap: [String: Set<String>] = [:]
+            var todayMap: [String: Int] = [:]
             var totalBytes: Int64 = 0
+            let cal = Calendar.current
 
             if let folders = try? fm.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
                 for folderURL in folders where folderURL.hasDirectoryPath {
@@ -1799,12 +1837,16 @@ class VaultViewModel: ObservableObject {
 
                     var itemsForUser: [MediaItem] = []
                     var idSet = Set<String>()
+                    var userTodayCount = 0
 
                     for fileURL in files {
                         let ext = fileURL.pathExtension.lowercased()
                         guard ["mp4", "mov", "jpg", "jpeg", "png"].contains(ext) else { continue }
 
                         let resourceValues = try? fileURL.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey])
+                        let fSize = Int64(resourceValues?.fileSize ?? 0)
+                        if fSize <= 0 { continue }
+
                         let fileNameNoExt = fileURL.deletingPathExtension().lastPathComponent
                         let fallback = resourceValues?.creationDate ?? resourceValues?.contentModificationDate ?? Date()
                         let parsed = VaultViewModel.parseTimestampAndSnapID(from: fileNameNoExt, fallbackDate: fallback)
@@ -1814,8 +1856,10 @@ class VaultViewModel: ObservableObject {
                             continue
                         }
 
-                        let fSize = Int64(resourceValues?.fileSize ?? 0)
                         totalBytes += fSize
+                        if cal.isDateInToday(parsed.date) {
+                            userTodayCount += 1
+                        }
 
                         let mediaItem = MediaItem(
                             id: "\(username)_\(fileURL.lastPathComponent)",
@@ -1836,6 +1880,7 @@ class VaultViewModel: ObservableObject {
                     userMap[username] = itemsForUser
                     allItems.append(contentsOf: itemsForUser)
                     snapIDMap[username.lowercased()] = idSet
+                    todayMap[username.lowercased()] = userTodayCount
                 }
             }
 
@@ -1849,11 +1894,13 @@ class VaultViewModel: ObservableObject {
             let finalUserMap = userMap
             let finalAllItems = allItems
             let finalSnapIDMap = snapIDMap
+            let finalTodayMap = todayMap
 
             await MainActor.run {
                 VaultViewModel.shared.mediaByUser = finalUserMap
                 VaultViewModel.shared.allIndexedItems = finalAllItems
                 VaultViewModel.shared.downloadedSnapIDsByUser = finalSnapIDMap
+                VaultViewModel.shared.todayCountByUser = finalTodayMap
                 VaultViewModel.shared.cachedVaultSizeText = sizeStr
                 VaultViewModel.shared.isIndexingMedia = false
             }
@@ -1882,8 +1929,10 @@ class VaultViewModel: ObservableObject {
         currentList.sort { $0.timestamp > $1.timestamp }
         mediaByUser[username] = currentList
 
-        allIndexedItems.append(contentsOf: uniqueNew)
-        allIndexedItems.sort { $0.timestamp > $1.timestamp }
+        let cal = Calendar.current
+        todayCountByUser[username.lowercased()] = currentList.filter { cal.isDateInToday($0.creationDate) }.count
+
+        allIndexedItems.insert(contentsOf: uniqueNew.sorted { $0.timestamp > $1.timestamp }, at: 0)
         recalculateVaultSizeText()
     }
 
@@ -1958,6 +2007,7 @@ class VaultViewModel: ObservableObject {
         }
         allIndexedItems.removeAll { $0.username.lowercased() == username.lowercased() }
         downloadedSnapIDsByUser.removeValue(forKey: username.lowercased())
+        todayCountByUser.removeValue(forKey: username.lowercased())
         recalculateVaultSizeText()
         appendLog("🗑️ تم حذف مجلد المقاطع للحساب @\(username) بالكامل")
     }
@@ -3327,6 +3377,164 @@ struct MediaThumbnailCell: View {
 
 // MARK: - 11. مشغل الصور والفيديو
 
+struct VideoScrubberBar: View {
+    @Binding var currentTime: Double
+    let duration: Double
+    let onSeekStarted: () -> Void
+    let onSeekChanged: (Double) -> Void
+    let onSeekEnded: (Double) -> Void
+
+    @State private var isDragging: Bool = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            let safeDuration = max(duration, 0.01)
+            let progress = min(max(currentTime / safeDuration, 0), 1)
+            let thumbSize: CGFloat = isDragging ? 22 : 18
+            let xPos = min(max(progress * width, thumbSize / 2), width - thumbSize / 2)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.25))
+                    .frame(height: 5)
+
+                Capsule()
+                    .fill(Color.yellow)
+                    .frame(width: max(0, progress * width), height: 5)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: thumbSize, height: thumbSize)
+                    .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                    .offset(x: xPos - thumbSize / 2)
+            }
+            .frame(height: 30)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if !isDragging {
+                            isDragging = true
+                            onSeekStarted()
+                        }
+                        let ratio = min(max(value.location.x / width, 0), 1)
+                        let targetTime = ratio * safeDuration
+                        currentTime = targetTime
+                        onSeekChanged(targetTime)
+                    }
+                    .onEnded { value in
+                        let ratio = min(max(value.location.x / width, 0), 1)
+                        let targetTime = ratio * safeDuration
+                        currentTime = targetTime
+                        isDragging = false
+                        onSeekEnded(targetTime)
+                    }
+            )
+        }
+        .frame(height: 30)
+    }
+}
+
+struct UIKitZoomableMediaContainer<Content: View>: UIViewRepresentable {
+    let content: Content
+    let resetToken: Bool
+    let onZoomChanged: (Bool) -> Void
+
+    init(resetToken: Bool, onZoomChanged: @escaping (Bool) -> Void, @ViewBuilder content: () -> Content) {
+        self.resetToken = resetToken
+        self.onZoomChanged = onZoomChanged
+        self.content = content()
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onZoomChanged: onZoomChanged)
+    }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let scrollView = UIScrollView()
+        scrollView.backgroundColor = .black
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 6.0
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.bouncesZoom = true
+        scrollView.delegate = context.coordinator
+
+        let host = UIHostingController(rootView: content)
+        host.view.backgroundColor = .clear
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(host.view)
+
+        NSLayoutConstraint.activate([
+            host.view.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
+            host.view.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
+            host.view.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
+            host.view.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
+            host.view.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
+            host.view.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor)
+        ])
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+
+        context.coordinator.hostingController = host
+        context.coordinator.scrollView = scrollView
+        context.coordinator.lastResetToken = resetToken
+        return scrollView
+    }
+
+    func updateUIView(_ uiView: UIScrollView, context: Context) {
+        context.coordinator.hostingController?.rootView = content
+        if context.coordinator.lastResetToken != resetToken {
+            context.coordinator.lastResetToken = resetToken
+            if uiView.zoomScale > 1.01 {
+                uiView.setZoomScale(1.0, animated: false)
+                onZoomChanged(false)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        let onZoomChanged: (Bool) -> Void
+        var hostingController: UIHostingController<Content>?
+        weak var scrollView: UIScrollView?
+        var lastResetToken: Bool = false
+
+        init(onZoomChanged: @escaping (Bool) -> Void) {
+            self.onZoomChanged = onZoomChanged
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            hostingController?.view
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            onZoomChanged(scrollView.zoomScale > 1.05)
+        }
+
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            onZoomChanged(scale > 1.05)
+        }
+
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard let sv = scrollView else { return }
+            if sv.zoomScale > 1.05 {
+                sv.setZoomScale(1.0, animated: true)
+            } else {
+                let point = gesture.location(in: hostingController?.view)
+                let size = sv.bounds.size
+                let targetScale: CGFloat = 2.5
+                let w = size.width / targetScale
+                let h = size.height / targetScale
+                let rect = CGRect(x: point.x - w / 2, y: point.y - h / 2, width: w, height: h)
+                sv.zoom(to: rect, animated: true)
+            }
+        }
+    }
+}
+
 struct ZoomableVideoLayerView: UIViewRepresentable {
     let player: AVPlayer
 
@@ -3415,6 +3623,7 @@ struct SwipeableMediaPlayerView: View {
                                     isCurrentPage: currentIndex == index,
                                     isMuted: isMuted,
                                     playbackSpeed: playbackSpeed,
+                                    playerEngineMode: vm.playerEngineMode,
                                     autoAdvance: vm.autoAdvancePlayer,
                                     onZoomChanged: { zoomed in
                                         if currentIndex == index {
@@ -3687,6 +3896,7 @@ struct SingleMediaPageView: View {
     let isCurrentPage: Bool
     let isMuted: Bool
     let playbackSpeed: Float
+    let playerEngineMode: Int
     let autoAdvance: Bool
     let onZoomChanged: (Bool) -> Void
     let onPinchStateChanged: (Bool) -> Void
@@ -3696,6 +3906,7 @@ struct SingleMediaPageView: View {
     @State private var player: AVPlayer? = nil
     @State private var loadedImage: UIImage? = nil
     @State private var endObserver: NSObjectProtocol? = nil
+    @State private var statusObservation: NSKeyValueObservation? = nil
     @State private var timeObserver: Any? = nil
 
     @State private var isSpeed2x: Bool = false
@@ -3704,6 +3915,8 @@ struct SingleMediaPageView: View {
     @State private var duration: Double = 1
     @State private var isSeeking: Bool = false
     @State private var wasPlayingBeforeSeek: Bool = true
+    @State private var inFlightSeek: Bool = false
+    @State private var lastSeekWallTime: TimeInterval = 0
 
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
@@ -3742,88 +3955,116 @@ struct SingleMediaPageView: View {
             ZStack {
                 Color.black
 
-                Group {
-                    if item.isVideo {
-                        if let player = player {
-                            ZoomableVideoLayerView(player: player)
-                                .frame(width: geo.size.width, height: geo.size.height)
-                        } else {
-                            ProgressView()
-                                .tint(.yellow)
-                                .scaleEffect(1.3)
-                        }
-                    } else {
-                        if let uiImage = loadedImage {
-                            Image(uiImage: uiImage)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: geo.size.width, height: geo.size.height)
-                        } else {
-                            ProgressView()
-                                .tint(.yellow)
-                        }
-                    }
-                }
-                .scaleEffect(zoomScale)
-                .offset(panOffset)
-                .frame(width: geo.size.width, height: geo.size.height)
-                .clipped()
-                .contentShape(Rectangle())
-                .gesture(
-                    MagnificationGesture()
-                        .onChanged { val in
-                            onPinchStateChanged(true)
-                            let newScale = min(max(1.0, lastZoomScale * val), 6.0)
-                            zoomScale = newScale
-                            panOffset = clampOffset(panOffset, scale: newScale, in: geo.size)
-                            onZoomChanged(newScale > 1.05)
-                        }
-                        .onEnded { _ in
-                            onPinchStateChanged(false)
-                            if zoomScale <= 1.05 {
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                                    zoomScale = 1.0
-                                    lastZoomScale = 1.0
-                                    panOffset = .zero
-                                    lastPanOffset = .zero
+                if playerEngineMode == 1 {
+                    UIKitZoomableMediaContainer(resetToken: isCurrentPage, onZoomChanged: onZoomChanged) {
+                        Group {
+                            if item.isVideo {
+                                if let player = player {
+                                    ZoomableVideoLayerView(player: player)
+                                        .frame(width: geo.size.width, height: geo.size.height)
+                                } else {
+                                    ProgressView()
+                                        .tint(.yellow)
+                                        .scaleEffect(1.3)
                                 }
-                                onZoomChanged(false)
                             } else {
-                                lastZoomScale = zoomScale
-                                lastPanOffset = panOffset
-                                onZoomChanged(true)
+                                if let uiImage = loadedImage {
+                                    Image(uiImage: uiImage)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: geo.size.width, height: geo.size.height)
+                                } else {
+                                    ProgressView()
+                                        .tint(.yellow)
+                                }
                             }
                         }
-                )
-                .simultaneousGesture(
-                    zoomScale > 1.05 ?
-                    DragGesture(minimumDistance: 2)
-                        .onChanged { val in
-                            let candidate = CGSize(
-                                width: lastPanOffset.width + val.translation.width,
-                                height: lastPanOffset.height + val.translation.height
-                            )
-                            panOffset = clampOffset(candidate, scale: zoomScale, in: geo.size)
-                        }
-                        .onEnded { _ in
-                            lastPanOffset = panOffset
-                        }
-                    : nil
-                )
-                .onTapGesture(count: 2) {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                        if zoomScale > 1.05 {
-                            zoomScale = 1.0
-                            lastZoomScale = 1.0
-                            panOffset = .zero
-                            lastPanOffset = .zero
-                            onZoomChanged(false)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                } else {
+                    Group {
+                        if item.isVideo {
+                            if let player = player {
+                                ZoomableVideoLayerView(player: player)
+                                    .frame(width: geo.size.width, height: geo.size.height)
+                            } else {
+                                ProgressView()
+                                    .tint(.yellow)
+                                    .scaleEffect(1.3)
+                            }
                         } else {
-                            zoomScale = 2.5
-                            lastZoomScale = 2.5
-                            panOffset = .zero
-                            lastPanOffset = .zero
-                            onZoomChanged(true)
+                            if let uiImage = loadedImage {
+                                Image(uiImage: uiImage)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: geo.size.width, height: geo.size.height)
+                            } else {
+                                ProgressView()
+                                    .tint(.yellow)
+                            }
+                        }
+                    }
+                    .scaleEffect(zoomScale)
+                    .offset(panOffset)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .gesture(
+                        MagnificationGesture()
+                            .onChanged { val in
+                                onPinchStateChanged(true)
+                                let newScale = min(max(1.0, lastZoomScale * val), 6.0)
+                                zoomScale = newScale
+                                panOffset = clampOffset(panOffset, scale: newScale, in: geo.size)
+                                onZoomChanged(newScale > 1.05)
+                            }
+                            .onEnded { _ in
+                                onPinchStateChanged(false)
+                                if zoomScale <= 1.05 {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                        zoomScale = 1.0
+                                        lastZoomScale = 1.0
+                                        panOffset = .zero
+                                        lastPanOffset = .zero
+                                    }
+                                    onZoomChanged(false)
+                                } else {
+                                    lastZoomScale = zoomScale
+                                    lastPanOffset = panOffset
+                                    onZoomChanged(true)
+                                }
+                            }
+                    )
+                    .simultaneousGesture(
+                        zoomScale > 1.05 ?
+                        DragGesture(minimumDistance: 2)
+                            .onChanged { val in
+                                let candidate = CGSize(
+                                    width: lastPanOffset.width + val.translation.width,
+                                    height: lastPanOffset.height + val.translation.height
+                                )
+                                panOffset = clampOffset(candidate, scale: zoomScale, in: geo.size)
+                            }
+                            .onEnded { _ in
+                                lastPanOffset = panOffset
+                            }
+                        : nil
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            if zoomScale > 1.05 {
+                                zoomScale = 1.0
+                                lastZoomScale = 1.0
+                                panOffset = .zero
+                                lastPanOffset = .zero
+                                onZoomChanged(false)
+                            } else {
+                                zoomScale = 2.5
+                                lastZoomScale = 2.5
+                                panOffset = .zero
+                                lastPanOffset = .zero
+                                onZoomChanged(true)
+                            }
                         }
                     }
                 }
@@ -3885,39 +4126,42 @@ struct SingleMediaPageView: View {
                                 .font(.caption2.monospacedDigit())
                                 .foregroundColor(.white.opacity(0.9))
 
-                            Slider(
-                                value: Binding(
-                                    get: { min(currentTime, max(duration, 0.01)) },
-                                    set: { newVal in
-                                        currentTime = newVal
-                                        let target = CMTime(seconds: newVal, preferredTimescale: 600)
-                                        player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-                                    }
-                                ),
-                                in: 0...max(duration, 0.01),
-                                onEditingChanged: { editing in
-                                    if editing {
-                                        if !isSeeking {
-                                            wasPlayingBeforeSeek = !isPausedByUser
-                                            isSeeking = true
-                                            onSeekingStateChanged(true)
-                                            player?.pause()
+                            VideoScrubberBar(
+                                currentTime: $currentTime,
+                                duration: duration,
+                                onSeekStarted: {
+                                    wasPlayingBeforeSeek = !isPausedByUser
+                                    isSeeking = true
+                                    inFlightSeek = false
+                                    onSeekingStateChanged(true)
+                                    player?.pause()
+                                },
+                                onSeekChanged: { targetSec in
+                                    let now = ProcessInfo.processInfo.systemUptime
+                                    guard !inFlightSeek && (now - lastSeekWallTime >= 0.08) else { return }
+                                    inFlightSeek = true
+                                    lastSeekWallTime = now
+                                    let target = CMTime(seconds: targetSec, preferredTimescale: 600)
+                                    player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                                        Task { @MainActor in
+                                            inFlightSeek = false
                                         }
-                                    } else {
-                                        let target = CMTime(seconds: currentTime, preferredTimescale: 600)
-                                        player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                                            Task { @MainActor in
-                                                isSeeking = false
-                                                onSeekingStateChanged(false)
-                                                if wasPlayingBeforeSeek && !isPausedByUser {
-                                                    applyCurrentRate()
-                                                }
+                                    }
+                                },
+                                onSeekEnded: { targetSec in
+                                    let target = CMTime(seconds: targetSec, preferredTimescale: 600)
+                                    player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                                        Task { @MainActor in
+                                            inFlightSeek = false
+                                            isSeeking = false
+                                            onSeekingStateChanged(false)
+                                            if wasPlayingBeforeSeek && !isPausedByUser {
+                                                applyCurrentRate()
                                             }
                                         }
                                     }
                                 }
                             )
-                            .tint(.yellow)
 
                             Text(formatSeconds(duration))
                                 .font(.caption2.monospacedDigit())
@@ -3982,13 +4226,30 @@ struct SingleMediaPageView: View {
 
     private func activateMedia() {
         if item.isVideo {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+            try? AVAudioSession.sharedInstance().setActive(true)
+
             if player == nil {
                 let playerItem = AVPlayerItem(url: item.url)
                 playerItem.audioTimePitchAlgorithm = .timeDomain
                 let avPlayer = AVPlayer(playerItem: playerItem)
+                avPlayer.automaticallyWaitsToMinimizeStalling = false
                 avPlayer.defaultRate = playbackSpeed
                 avPlayer.isMuted = isMuted
                 player = avPlayer
+
+                statusObservation = playerItem.observe(\.status, options: [.new]) { itemObj, _ in
+                    if itemObj.status == .readyToPlay {
+                        Task { @MainActor in
+                            guard isCurrentPage, !isPausedByUser, !isSeeking else { return }
+                            let dur = itemObj.duration.seconds
+                            if dur.isFinite && dur > 0 {
+                                duration = dur
+                            }
+                            applyCurrentRate()
+                        }
+                    }
+                }
 
                 endObserver = NotificationCenter.default.addObserver(
                     forName: .AVPlayerItemDidPlayToEndTime,
@@ -4030,6 +4291,10 @@ struct SingleMediaPageView: View {
     private func deactivateVideo() {
         isSpeed2x = false
         isPausedByUser = false
+        isSeeking = false
+        inFlightSeek = false
+        statusObservation?.invalidate()
+        statusObservation = nil
         if let tObs = timeObserver {
             player?.removeTimeObserver(tObs)
             timeObserver = nil
@@ -4061,6 +4326,7 @@ struct SettingsScreenView: View {
     @State private var draftStartMuted: Bool = false
     @State private var draftHaptic: Bool = true
     @State private var draftHideEmpty: Bool = false
+    @State private var draftPlayerEngine: Int = 0
 
     @State private var alertTitle: String = ""
     @State private var alertMessage: String = ""
@@ -4085,7 +4351,8 @@ struct SettingsScreenView: View {
                draftAutoAdvance != vm.autoAdvancePlayer ||
                draftStartMuted != vm.startVideosMuted ||
                draftHaptic != vm.hapticOnComplete ||
-               draftHideEmpty != vm.hideEmptyFolders
+               draftHideEmpty != vm.hideEmptyFolders ||
+               draftPlayerEngine != vm.playerEngineMode
     }
 
     var body: some View {
@@ -4170,6 +4437,10 @@ struct SettingsScreenView: View {
                 }
 
                 Section(header: Text("خيارات مشغل الصور والفيديو والمعرض")) {
+                    Picker("نوع مشغل الوسائط", selection: $draftPlayerEngine) {
+                        Text("المشغل السريع (SwiftUI)").tag(0)
+                        Text("المشغل الانسيابي (UIKit Zoom)").tag(1)
+                    }
                     Toggle("الانتقال التلقائي للسنابة التالية بعد انتهاء الفيديو", isOn: $draftAutoAdvance)
                     Toggle("بدء تشغيل الفيديوهات بدون صوت (كتم افتراضي)", isOn: $draftStartMuted)
                     Toggle("إخفاء مجلدات الحسابات الفارغة في المعرض", isOn: $draftHideEmpty)
@@ -4202,7 +4473,8 @@ struct SettingsScreenView: View {
                             autoAdvance: draftAutoAdvance,
                             startMuted: draftStartMuted,
                             haptic: draftHaptic,
-                            hideEmpty: draftHideEmpty
+                            hideEmpty: draftHideEmpty,
+                            playerEngine: draftPlayerEngine
                         )
                         alertTitle = "تم الحفظ ✅"
                         alertMessage = "تم حفظ واعتماد جميع إعداداتك بنجاح."
@@ -4297,6 +4569,7 @@ struct SettingsScreenView: View {
         draftStartMuted = vm.startVideosMuted
         draftHaptic = vm.hapticOnComplete
         draftHideEmpty = vm.hideEmptyFolders
+        draftPlayerEngine = vm.playerEngineMode
 
         var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
         comps.hour = vm.autoDownloadHour
