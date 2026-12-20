@@ -2120,6 +2120,62 @@ struct ContentView: View {
 
 // MARK: - 8. شاشة الحسابات والتحميل
 
+enum CertificateExpiryHelper {
+    static func expirationDate() -> Date? {
+        if let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+           let data = try? Data(contentsOf: url),
+           let rawStr = String(data: data, encoding: .isoLatin1),
+           let startRange = rawStr.range(of: "<plist"),
+           let endRange = rawStr.range(of: "</plist>"),
+           startRange.lowerBound < endRange.upperBound {
+            let plistStr = String(rawStr[startRange.lowerBound..<endRange.upperBound])
+            if let plistData = plistStr.data(using: .utf8),
+               let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+               let expDate = plist["ExpirationDate"] as? Date {
+                return expDate
+            }
+        }
+        if let execURL = Bundle.main.executableURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: execURL.path),
+           let modDate = (attrs[.modificationDate] as? Date) ?? (attrs[.creationDate] as? Date) {
+            return modDate.addingTimeInterval(7 * 24 * 3600)
+        }
+        return nil
+    }
+}
+
+struct CertificateCountdownBadge: View {
+    private let expiryDate: Date? = CertificateExpiryHelper.expirationDate()
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            if let exp = expiryDate {
+                let remaining = max(0, exp.timeIntervalSince(context.date))
+                let totalHours = Int(remaining) / 3600
+                let days = totalHours / 24
+                let hours = totalHours % 24
+                let badgeColor: Color = {
+                    if remaining <= 0 || days == 0 { return .red }
+                    if days == 1 { return .orange }
+                    return .green
+                }()
+
+                HStack(spacing: 4) {
+                    Image(systemName: "clock.badge.checkmark")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(remaining <= 0 ? "انتهت الشهادة" : "\(days)ي \(hours)س")
+                        .font(.system(size: 11, weight: .bold).monospacedDigit())
+                }
+                .foregroundColor(badgeColor)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(badgeColor.opacity(0.14))
+                .cornerRadius(8)
+            }
+        }
+    }
+}
+
 struct AccountsAndDownloadView: View {
     @ObservedObject var vm: VaultViewModel
     @State private var selectedCategory: Int = 0
@@ -2565,6 +2621,11 @@ struct AccountsAndDownloadView: View {
             }
             .navigationTitle("SnapVault 2 👻")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    CertificateCountdownBadge()
+                }
+            }
         }
     }
 }
