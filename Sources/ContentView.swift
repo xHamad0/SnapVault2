@@ -32,7 +32,13 @@ struct SnapAccount: Identifiable, Codable, Equatable {
         self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         self.username = try container.decode(String.self, forKey: .username)
         self.category = try container.decodeIfPresent(Int.self, forKey: .category) ?? 0
-        self.isSelectedForDownload = try container.decodeIfPresent(Bool.self, forKey: .isSelectedForDownload) ?? true
+        if let selected = try container.decodeIfPresent(Bool.self, forKey: .isSelectedForDownload) {
+            self.isSelectedForDownload = selected
+        } else {
+            enum AltKeys: String, CodingKey { case isSelected }
+            let alt = try decoder.container(keyedBy: AltKeys.self)
+            self.isSelectedForDownload = try alt.decodeIfPresent(Bool.self, forKey: .isSelected) ?? true
+        }
     }
 }
 
@@ -559,11 +565,6 @@ class VaultViewModel: ObservableObject {
         FileManager.default.url(forUbiquityContainerIdentifier: nil) != nil
     }
 
-    private var publicBackupFileURL: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return docs.appendingPathComponent("SnapVault_Accounts_Backup.json")
-    }
-
     private var iCloudBackupFileURL: URL? {
         guard let root = FileManager.default.url(forUbiquityContainerIdentifier: nil) else { return nil }
         let dir = root.appendingPathComponent("Documents", isDirectory: true)
@@ -721,15 +722,13 @@ class VaultViewModel: ObservableObject {
     }
 
     func saveAccounts() {
-        if let encoded = try? JSONEncoder().encode(accounts) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let encoded = try? encoder.encode(accounts) {
             UserDefaults.standard.set(encoded, forKey: "SnapVault_Accounts")
             try? encoded.write(to: accountsBackupFileURL, options: .atomic)
-        }
-        let prettyBackup = makeAccountsBackupJSONData()
-        if !prettyBackup.isEmpty {
-            try? prettyBackup.write(to: publicBackupFileURL, options: .atomic)
             if let iCloudURL = iCloudBackupFileURL {
-                try? prettyBackup.write(to: iCloudURL, options: .atomic)
+                try? encoded.write(to: iCloudURL, options: .atomic)
             }
             let nowTs = Date().timeIntervalSince1970
             UserDefaults.standard.set(nowTs, forKey: lastBackupTimeKey)
